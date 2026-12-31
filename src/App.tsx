@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrowserRouter as Router, Routes, Route, useNavigate } from 'react-router-dom'
-import { Smartphone, AlertCircle, Plus, FileCode2, BookText, RefreshCw, Trash2, Server, LayoutGrid, Folder } from 'lucide-react'
+import { Smartphone, AlertCircle, Plus, FileCode2, BookText, RefreshCw, Trash2, Server, LayoutGrid, Folder, Pencil, Check, X } from 'lucide-react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './components/ui/table'
 import { Skeleton } from './components/ui/skeleton'
@@ -72,24 +72,91 @@ function DeviceList() {
     const [selectedSerials, setSelectedSerials] = useState<string[]>([]);
     const [reconnectingSerials, setReconnectingSerials] = useState<string[]>([]);
     const [redroidSummary, setRedroidSummary] = useState<{ running: number; total: number } | null>(null);
+    const [redroidBySerial, setRedroidBySerial] = useState<Record<string, { id: string; name: string; image: string; running: boolean }>>({});
+    const [deviceAliases, setDeviceAliases] = useState<Record<string, string>>({});
+    const [editingSerial, setEditingSerial] = useState<string | null>(null);
+    const [editingNameValue, setEditingNameValue] = useState('');
+    const [savingName, setSavingName] = useState(false);
     const reconnectCooldownRef = useRef<Map<string, number>>(new Map());
 
     useEffect(() => {
         let cancelled = false;
         fetch('/api/redroid/instances')
             .then((r) => (r.ok ? r.json() : null))
-            .then((data: { success?: boolean; instances?: Array<{ running?: boolean }> } | null) => {
+            .then((data: { success?: boolean; instances?: Array<{ id: string; name: string; image: string; running?: boolean; adbSerial?: string | null }> } | null) => {
                 if (cancelled || !data?.success || !Array.isArray(data.instances)) return;
+                const map: Record<string, { id: string; name: string; image: string; running: boolean }> = {};
+                for (const inst of data.instances) {
+                    if (inst.adbSerial) {
+                        map[inst.adbSerial] = {
+                            id: inst.id,
+                            name: inst.name,
+                            image: inst.image,
+                            running: Boolean(inst.running),
+                        };
+                    }
+                }
+                setRedroidBySerial(map);
                 setRedroidSummary({
                     running: data.instances.filter((i) => i.running).length,
                     total: data.instances.length,
                 });
             })
             .catch(() => undefined);
+
+        fetch('/api/devices/aliases')
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: { success?: boolean; aliases?: Record<string, string> } | null) => {
+                if (cancelled || !data?.success || !data.aliases) return;
+                setDeviceAliases(data.aliases);
+            })
+            .catch(() => undefined);
+
         return () => {
             cancelled = true;
         };
     }, []);
+
+    const startEditingName = (device: DeviceBasicInfo) => {
+        const current = deviceAliases[device.serial] || redroidBySerial[device.serial]?.name || device.model || '';
+        setEditingSerial(device.serial);
+        setEditingNameValue(current);
+    };
+
+    const cancelEditingName = () => {
+        setEditingSerial(null);
+        setEditingNameValue('');
+    };
+
+    const saveEditingName = async (serial: string) => {
+        setSavingName(true);
+        try {
+            const res = await fetch(`/api/devices/registered/${encodeURIComponent(serial)}/name`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: editingNameValue.trim() }),
+            });
+            const data = await res.json().catch(() => null) as { success?: boolean; name?: string | null; message?: string } | null;
+            if (!res.ok || !data?.success) {
+                throw new Error(data?.message || `Không lưu được tên (HTTP ${res.status})`);
+            }
+            setDeviceAliases((prev) => {
+                const next = { ...prev };
+                if (data.name) {
+                    next[serial] = data.name;
+                } else {
+                    delete next[serial];
+                }
+                return next;
+            });
+            setEditingSerial(null);
+            setEditingNameValue('');
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Không thể lưu tên thiết bị');
+        } finally {
+            setSavingName(false);
+        }
+    };
 
     useEffect(() => {
         let socket: WebSocket | null = null;
@@ -519,7 +586,7 @@ function DeviceList() {
                                             disabled={selectableDevices.length === 0}
                                         />
                                     </TableHead>
-                                    <TableHead>Model</TableHead>
+                                    <TableHead>Tên / Instance</TableHead>
                                     <TableHead className="text-center">Actions</TableHead>
                                     <TableHead>Serial</TableHead>
                                     <TableHead className="text-center">Transport ID</TableHead>
@@ -537,7 +604,83 @@ function DeviceList() {
                                                 disabled={(device.transportId ?? -1) < 0 || device.state !== 'device'}
                                             />
                                         </TableCell>
-                                        <TableCell className="font-medium">{device.model || 'Unknown Device'}</TableCell>
+                                        <TableCell className="font-medium">
+                                            {editingSerial === device.serial ? (
+                                                <div className="flex items-center gap-1 max-w-[260px]">
+                                                    <Input
+                                                        value={editingNameValue}
+                                                        onChange={(e) => setEditingNameValue(e.target.value)}
+                                                        placeholder={redroidBySerial[device.serial]?.name || device.model || 'Tên thiết bị'}
+                                                        className="h-7 text-xs"
+                                                        autoFocus
+                                                        disabled={savingName}
+                                                        onKeyDown={(e) => {
+                                                            if (e.key === 'Enter') void saveEditingName(device.serial);
+                                                            if (e.key === 'Escape') cancelEditingName();
+                                                        }}
+                                                    />
+                                                    <Button
+                                                        variant="ghost"
+                                                        size="icon"
+                                                        className="h-7 w-7 shrink-0 text-emerald-600 hover:text-emerald-700"
+                                                        title="Lưu tên (để trống để về mặc định)"
+                                                        disabled={savingName}
+                                                        onClick={() => void saveEditingName(device.serial)}
+                                                    >
+                                                        <Check className="h-3.5 w-3.5" />
+                                                    </Button>
+                                                    <Button
+                                                        variant="ghost"
+                                                        size="icon"
+                                                        className="h-7 w-7 shrink-0 text-muted-foreground"
+                                                        title="Hủy"
+                                                        disabled={savingName}
+                                                        onClick={cancelEditingName}
+                                                    >
+                                                        <X className="h-3.5 w-3.5" />
+                                                    </Button>
+                                                </div>
+                                            ) : (() => {
+                                                const alias = deviceAliases[device.serial];
+                                                const inst = redroidBySerial[device.serial];
+                                                const primaryName = alias || inst?.name || device.model || 'Unknown Device';
+                                                const subtitleParts: string[] = [];
+                                                if (alias && inst?.name && inst.name !== alias) {
+                                                    subtitleParts.push(inst.name);
+                                                }
+                                                if (device.model && device.model !== primaryName) {
+                                                    subtitleParts.push(device.model);
+                                                }
+                                                return (
+                                                    <div className="flex items-center gap-1.5 group">
+                                                        <div className="min-w-0">
+                                                            <div className="flex items-center gap-1.5">
+                                                                <span className="truncate font-semibold">{primaryName}</span>
+                                                                {inst && (
+                                                                    <Badge variant="outline" className="h-4 px-1.5 text-[10px] font-normal text-emerald-700 border-emerald-500/40 bg-emerald-500/10 dark:text-emerald-400">
+                                                                        Redroid
+                                                                    </Badge>
+                                                                )}
+                                                            </div>
+                                                            {subtitleParts.length > 0 && (
+                                                                <div className="text-[11px] font-normal text-muted-foreground truncate">
+                                                                    {subtitleParts.join(' · ')}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                        <Button
+                                                            variant="ghost"
+                                                            size="icon"
+                                                            className="h-6 w-6 shrink-0 opacity-60 hover:opacity-100"
+                                                            title="Đổi tên hiển thị"
+                                                            onClick={() => startEditingName(device)}
+                                                        >
+                                                            <Pencil className="h-3 w-3" />
+                                                        </Button>
+                                                    </div>
+                                                );
+                                            })()}
+                                        </TableCell>
                                         <TableCell className="text-center">
                                             <div className="flex items-center justify-center gap-1">
                                                 <Button

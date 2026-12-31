@@ -626,7 +626,7 @@ export async function redroidRoutes(fastify: FastifyInstance) {
                             {
                                 AttachStdout: true,
                                 AttachStderr: true,
-                                Cmd: ["sh", "-c", fixParts.join("; ")],
+                                Cmd: ["/system/bin/sh", "-c", fixParts.join("; ")],
                             },
                             15_000,
                         );
@@ -741,6 +741,40 @@ export async function redroidRoutes(fastify: FastifyInstance) {
             name: target.name,
             logs: stripDockerLogHeaders(rawLogs),
         };
+    });
+
+    fastify.post("/instances/:id/rename", {
+        schema: {
+            body: {
+                type: "object",
+                required: ["name"],
+                properties: {
+                    name: { type: "string", minLength: 2, maxLength: 48 },
+                },
+            },
+        },
+    }, async (req: FastifyRequest<{ Params: { id: string }; Body: { name: string } }>, reply) => {
+        const target = await resolveRedroidContainer(decodeURIComponent(req.params.id));
+        if (!target) return reply.status(404).send({ error: "Redroid instance not found" });
+
+        const safeName = req.body.name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/^-+|-+$/g, "");
+        if (!safeName || safeName.length < 2) {
+            return reply.status(400).send({ error: "Tên container chỉ dùng chữ không dấu, số, - hoặc _ (tối thiểu 2 ký tự)" });
+        }
+        if (safeName === target.name) {
+            return { success: true, id: target.id, name: safeName };
+        }
+
+        const res = await dockerRequest<{ message?: string }>(
+            "POST",
+            `/containers/${target.id}/rename?name=${encodeURIComponent(safeName)}`,
+        );
+        if (res.status >= 400) {
+            return reply.status(res.status === 409 ? 409 : 500).send({
+                error: res.data.message || `Không đổi được tên container (HTTP ${res.status})`,
+            });
+        }
+        return { success: true, id: target.id, name: safeName };
     });
 
     fastify.delete("/instances/:id", async (req: FastifyRequest<{ Params: { id: string }; Querystring: { wipeData?: string } }>, reply) => {

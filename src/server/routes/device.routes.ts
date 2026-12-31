@@ -243,6 +243,78 @@ export async function deviceRoutes(fastify: FastifyInstance, prisma: PrismaClien
         }
     });
 
+    // List custom display names (aliases) stored in Device.market_name
+    fastify.get("/aliases", async (_request, reply) => {
+        try {
+            const rows = await prisma.device.findMany({
+                where: {
+                    market_name: {
+                        not: null,
+                    },
+                },
+                select: {
+                    serial_no: true,
+                    market_name: true,
+                },
+            });
+            const aliases: Record<string, string> = {};
+            for (const row of rows) {
+                const name = row.market_name?.trim();
+                if (name) {
+                    aliases[row.serial_no] = name;
+                }
+            }
+            return { success: true, aliases };
+        } catch (error) {
+            fastify.log.error(error, "Failed to load device aliases");
+            return reply.code(500).send({
+                success: false,
+                message: "Failed to load device aliases",
+            });
+        }
+    });
+
+    // Update or clear custom display name for any device serial
+    fastify.put("/registered/:serial/name", {
+        schema: {
+            params: {
+                type: "object",
+                required: ["serial"],
+                properties: {
+                    serial: { type: "string", minLength: 1 },
+                },
+            },
+            body: {
+                type: "object",
+                required: ["name"],
+                properties: {
+                    name: { type: "string", maxLength: 80 },
+                },
+            },
+        },
+    }, async (request: FastifyRequest<{ Params: { serial: string }; Body: { name: string } }>, reply) => {
+        const serial = decodeURIComponent(request.params.serial).trim();
+        const trimmedName = request.body.name.trim();
+        try {
+            await prisma.device.upsert({
+                where: { serial_no: serial },
+                update: { market_name: trimmedName || null },
+                create: { serial_no: serial, market_name: trimmedName || null },
+            });
+            return {
+                success: true,
+                serial,
+                name: trimmedName || null,
+            };
+        } catch (error) {
+            request.log.error({ error, serial }, "Failed to update device name");
+            return reply.code(500).send({
+                success: false,
+                message: "Failed to update device name",
+            });
+        }
+    });
+
     // Delete a stored/offline device from the database
     fastify.delete("/registered/:serial", {
         schema: {

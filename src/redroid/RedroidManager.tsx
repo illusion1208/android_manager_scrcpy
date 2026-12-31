@@ -3,12 +3,14 @@ import { useNavigate } from "react-router-dom";
 import {
     AlertCircle,
     ArrowLeft,
+    Check,
     CheckCircle2,
     Cpu,
     Folder,
     HardDrive,
     LayoutGrid,
     Monitor,
+    Pencil,
     Play,
     Plus,
     RefreshCw,
@@ -153,6 +155,10 @@ export default function RedroidManager() {
     // Delete confirm dialog
     const [deleteTarget, setDeleteTarget] = useState<RedroidInstance | null>(null);
     const [wipeData, setWipeData] = useState(false);
+
+    // Inline container rename state
+    const [renamingId, setRenamingId] = useState<string | null>(null);
+    const [renameValue, setRenameValue] = useState("");
 
     const stopJobPolling = useCallback(() => {
         if (jobPollRef.current !== null) {
@@ -332,6 +338,33 @@ export default function RedroidManager() {
                 logs: `Lỗi đọc logs: ${err instanceof Error ? err.message : String(err)}`,
                 loading: false,
             });
+        }
+    };
+
+    const submitRename = async (inst: RedroidInstance) => {
+        const nextName = renameValue.trim();
+        if (!nextName || nextName === inst.name) {
+            setRenamingId(null);
+            return;
+        }
+        setBusyId(inst.id);
+        setError(null);
+        try {
+            const res = await fetch(`/api/redroid/instances/${encodeURIComponent(inst.id)}/rename`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name: nextName }),
+            });
+            const data = await res.json().catch(() => null) as { success?: boolean; error?: string } | null;
+            if (!res.ok || !data?.success) {
+                throw new Error(data?.error || `Đổi tên thất bại (HTTP ${res.status})`);
+            }
+            setRenamingId(null);
+            await fetchAll();
+        } catch (err) {
+            setError(err instanceof Error ? err.message : "Đổi tên container thất bại");
+        } finally {
+            setBusyId(null);
         }
     };
 
@@ -548,7 +581,56 @@ export default function RedroidManager() {
                                 >
                                     <div className="min-w-0 space-y-1.5">
                                         <div className="flex flex-wrap items-center gap-2">
-                                            <span className="font-semibold text-sm">{inst.name}</span>
+                                            {renamingId === inst.id ? (
+                                                <div className="flex items-center gap-1">
+                                                    <Input
+                                                        value={renameValue}
+                                                        onChange={(e) => setRenameValue(e.target.value)}
+                                                        className="h-7 w-44 text-xs"
+                                                        autoFocus
+                                                        disabled={isBusy}
+                                                        onKeyDown={(e) => {
+                                                            if (e.key === "Enter") void submitRename(inst);
+                                                            if (e.key === "Escape") setRenamingId(null);
+                                                        }}
+                                                    />
+                                                    <Button
+                                                        size="icon"
+                                                        variant="ghost"
+                                                        className="h-7 w-7 text-emerald-600"
+                                                        disabled={isBusy}
+                                                        onClick={() => void submitRename(inst)}
+                                                        title="Lưu tên container"
+                                                    >
+                                                        <Check className="h-3.5 w-3.5" />
+                                                    </Button>
+                                                    <Button
+                                                        size="icon"
+                                                        variant="ghost"
+                                                        className="h-7 w-7"
+                                                        disabled={isBusy}
+                                                        onClick={() => setRenamingId(null)}
+                                                        title="Hủy"
+                                                    >
+                                                        <X className="h-3.5 w-3.5" />
+                                                    </Button>
+                                                </div>
+                                            ) : (
+                                                <span className="inline-flex items-center gap-1 font-semibold text-sm">
+                                                    {inst.name}
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setRenamingId(inst.id);
+                                                            setRenameValue(inst.name);
+                                                        }}
+                                                        className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                                                        title="Đổi tên container"
+                                                    >
+                                                        <Pencil className="h-3 w-3" />
+                                                    </button>
+                                                </span>
+                                            )}
                                             <Badge
                                                 variant={inst.running ? "default" : "secondary"}
                                                 className={inst.running ? "bg-emerald-600 text-[10px]" : "text-[10px]"}
