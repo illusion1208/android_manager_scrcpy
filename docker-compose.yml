@@ -23,6 +23,21 @@ services:
       - LOG_LEVEL=info
       - REDROID_HOST_DATA_DIR=${REDROID_HOST_DATA_DIR:-/var/lib/redroid/instances}
       - REDROID_CONTAINER_DATA_DIR=/host-redroid/instances
+      - HAUTO_ENGINE_URL=http://127.0.0.1:8095
     # If using host network, ports mapping is ignored, but helpful for documentation
     # ports:
     #   - "8080:8080"
+
+  hauto-engine:
+    build: ./hauto-engine
+    image: android-manager-hauto:latest
+    container_name: hauto-engine
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./hauto-data:/data
+    environment:
+      - ADB_HOST=127.0.0.1
+      - ADB_PORT=5037
+      - HAUTO_DATA_DIR=/data
+      - TZ=Asia/Ho_Chi_Minh

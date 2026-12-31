@@ -6,7 +6,7 @@ import { config } from "./config.js";
 import { deviceRoutes } from "./routes/device.routes.js";
 import { adbRoutes } from "./routes/adb.routes.js";
 import { deviceToolsRoutes } from "./routes/device-tools.routes.js";
-import { macroRoutes } from "./routes/macro.routes.js";
+import { hautoRoutes } from "./routes/hauto.routes.js";
 import { redroidRoutes } from "./routes/redroid.routes.js";
 import { prisma } from "./prisma.js";
 import fs from "fs";
@@ -125,8 +125,8 @@ await fastify.register(async (fastify) => {
 }, { prefix: "/api/adb" });
 
 await fastify.register(async (fastify) => {
-    await macroRoutes(fastify);
-}, { prefix: "/api/macros" });
+    await hautoRoutes(fastify);
+}, { prefix: "/api/hauto" });
 
 await fastify.register(async (fastify) => {
     await redroidRoutes(fastify);

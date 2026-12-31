@@ -22,6 +22,7 @@ import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Badge } from "../components/ui/badge";
 import { Spinner } from "../components/ui/spinner";
+import { readPref, writePref } from "../lib/preferences";
 
 export type DeviceToolsMode = "apps" | "files" | null;
 
@@ -124,14 +125,24 @@ export function DeviceToolsPanel({
     }, []);
 
     // ---- Apps state ----
-    const [appFilterType, setAppFilterType] = useState<"user" | "all">("user");
+    const [appFilterType, setAppFilterType] = useState<"user" | "all">(() =>
+        readPref<"user" | "all">("amc.tools.appFilter", "user"),
+    );
     const [appQuery, setAppQuery] = useState("");
     const [apps, setApps] = useState<AppEntry[]>([]);
     const [appsLoading, setAppsLoading] = useState(false);
     const [busyPkg, setBusyPkg] = useState<string | null>(null);
 
     // ---- Files state ----
-    const [currentDir, setCurrentDir] = useState("/sdcard");
+    const [currentDir, setCurrentDir] = useState<string>(() => readPref("amc.tools.lastDir", "/sdcard"));
+
+    useEffect(() => {
+        writePref("amc.tools.appFilter", appFilterType);
+    }, [appFilterType]);
+
+    useEffect(() => {
+        writePref("amc.tools.lastDir", currentDir);
+    }, [currentDir]);
     const [parentDir, setParentDir] = useState<string | null>("/");
     const [entries, setEntries] = useState<FileEntry[]>([]);
     const [filesLoading, setFilesLoading] = useState(false);

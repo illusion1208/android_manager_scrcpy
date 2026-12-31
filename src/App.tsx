@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrowserRouter as Router, Routes, Route, useNavigate } from 'react-router-dom'
-import { Smartphone, AlertCircle, Plus, FileCode2, BookText, RefreshCw, Trash2, Server, LayoutGrid, Folder, Pencil, Check, X } from 'lucide-react'
+import { Smartphone, AlertCircle, Plus, RefreshCw, Trash2, Server, LayoutGrid, Folder, Pencil, Check, X, Bot } from 'lucide-react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './components/ui/table'
 import { Skeleton } from './components/ui/skeleton'
@@ -13,12 +13,12 @@ import { Label } from './components/ui/label';
 import { Checkbox } from './components/ui/checkbox';
 import type { DeviceBasicInfo } from './types/device.types';
 import { APP_VERSION } from './version';
+import { readPref, writePref } from './lib/preferences';
 
 const DeviceDetail = lazy(() => import('./scrcpy/DeviceDetail'));
 const MultiDeviceView = lazy(() => import('./scrcpy/MultiDeviceView'));
-const MacroEditor = lazy(() => import('./macro/MacroEditor'));
-const MacroScriptDocs = lazy(() => import('./macro/MacroScriptDocs'));
 const RedroidManager = lazy(() => import('./redroid/RedroidManager'));
+const Epic7AutoPage = lazy(() => import('./hauto/Epic7AutoPage'));
 
 function RouteFallback() {
     return (
@@ -69,9 +69,10 @@ function DeviceList() {
     const [connectBusy, setConnectBusy] = useState(false);
     const [pairBusy, setPairBusy] = useState(false);
     const [connectError, setConnectError] = useState<string | null>(null);
-    const [selectedSerials, setSelectedSerials] = useState<string[]>([]);
+    const [selectedSerials, setSelectedSerials] = useState<string[]>(() => readPref<string[]>('amc.home.selectedSerials', []));
     const [reconnectingSerials, setReconnectingSerials] = useState<string[]>([]);
     const [redroidSummary, setRedroidSummary] = useState<{ running: number; total: number } | null>(null);
+    const [activeAutoRuns, setActiveAutoRuns] = useState<number>(0);
     const [redroidBySerial, setRedroidBySerial] = useState<Record<string, { id: string; name: string; image: string; running: boolean }>>({});
     const [deviceAliases, setDeviceAliases] = useState<Record<string, string>>({});
     const [editingSerial, setEditingSerial] = useState<string | null>(null);
@@ -109,6 +110,14 @@ function DeviceList() {
             .then((data: { success?: boolean; aliases?: Record<string, string> } | null) => {
                 if (cancelled || !data?.success || !data.aliases) return;
                 setDeviceAliases(data.aliases);
+            })
+            .catch(() => undefined);
+
+        fetch('/api/hauto/health')
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: { activeRuns?: number } | null) => {
+                if (cancelled || typeof data?.activeRuns !== 'number') return;
+                setActiveAutoRuns(data.activeRuns);
             })
             .catch(() => undefined);
 
@@ -246,8 +255,13 @@ function DeviceList() {
     const allSelectableSelected = selectableDevices.length > 0 && selectedSelectableCount === selectableDevices.length;
 
     useEffect(() => {
+        if (devices.length === 0) return;
         setSelectedSerials((prev) => prev.filter((serial) => selectableDevices.some((device) => device.serial === serial)));
-    }, [selectableDevices]);
+    }, [devices.length, selectableDevices]);
+
+    useEffect(() => {
+        writePref('amc.home.selectedSerials', selectedSerials);
+    }, [selectedSerials]);
 
     const resetAddDeviceDialog = () => {
         setDialogOpen(false);
@@ -452,13 +466,18 @@ function DeviceList() {
                                     </span>
                                 )}
                             </Button>
-                            <Button variant="outline" size="sm" onClick={() => navigate('/macro-docs')}>
-                                <BookText className="h-4 w-4 mr-2" />
-                                Macro Docs
-                            </Button>
-                            <Button variant="outline" size="sm" onClick={() => navigate('/macro-editor')}>
-                                <FileCode2 className="h-4 w-4 mr-2" />
-                                Macro Editor
+                            <Button
+                                size="sm"
+                                className="bg-indigo-600 text-white hover:bg-indigo-700"
+                                onClick={() => navigate('/automation')}
+                            >
+                                <Bot className="h-4 w-4 mr-2" />
+                                Epic 7 Auto
+                                {activeAutoRuns > 0 && (
+                                    <span className="ml-1.5 rounded-full bg-white/20 px-1.5 py-0.2 text-[11px] font-semibold">
+                                        {activeAutoRuns}
+                                    </span>
+                                )}
                             </Button>
                             <Button
                                 variant="outline"
@@ -696,6 +715,16 @@ function DeviceList() {
                                                 <Button
                                                     variant="outline"
                                                     size="icon"
+                                                    className="h-8 w-8 text-indigo-600 hover:text-indigo-700"
+                                                    disabled={(device.transportId ?? -1) < 0 || device.state !== 'device'}
+                                                    title="Epic 7 Auto (H-Auto)"
+                                                    onClick={() => navigate(`/device/${encodeURIComponent(device.serial)}?panel=auto`)}
+                                                >
+                                                    <Bot className="h-4 w-4" />
+                                                </Button>
+                                                <Button
+                                                    variant="outline"
+                                                    size="icon"
                                                     className="h-8 w-8"
                                                     disabled={(device.transportId ?? -1) < 0 || device.state !== 'device'}
                                                     title="App Manager"
@@ -800,8 +829,7 @@ function App() {
                 <Route path="/" element={<DeviceList />} />
                 <Route path="/device/:serial" element={<LazyRoute><DeviceDetail /></LazyRoute>} />
                 <Route path="/devices" element={<LazyRoute><MultiDeviceView /></LazyRoute>} />
-                <Route path="/macro-editor" element={<LazyRoute><MacroEditor /></LazyRoute>} />
-                <Route path="/macro-docs" element={<LazyRoute><MacroScriptDocs /></LazyRoute>} />
+                <Route path="/automation" element={<LazyRoute><Epic7AutoPage /></LazyRoute>} />
                 <Route path="/redroid" element={<LazyRoute><RedroidManager /></LazyRoute>} />
             </Routes>
         </Router>

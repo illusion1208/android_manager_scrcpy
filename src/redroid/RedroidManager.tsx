@@ -37,6 +37,7 @@ import {
     DialogHeader,
     DialogTitle,
 } from "../components/ui/dialog";
+import { readPref, writePref } from "../lib/preferences";
 
 type RedroidPreset = {
     id: string;
@@ -97,9 +98,10 @@ type RedroidJob = {
 };
 
 const RESOLUTION_PRESETS = [
+    { label: "1600×900 (Epic 7 Auto chuẩn)", width: 1600, height: 900, dpi: 240 },
+    { label: "1280×720 (Game ngang HD)", width: 1280, height: 720, dpi: 240 },
     { label: "720×1280 (Dọc HD)", width: 720, height: 1280, dpi: 320 },
     { label: "1080×1920 (Dọc FHD)", width: 1080, height: 1920, dpi: 420 },
-    { label: "1280×720 (Game ngang HD)", width: 1280, height: 720, dpi: 240 },
     { label: "1920×1080 (Game ngang FHD)", width: 1920, height: 1080, dpi: 320 },
 ];
 
@@ -128,20 +130,47 @@ export default function RedroidManager() {
     const [error, setError] = useState<string | null>(null);
     const [busyId, setBusyId] = useState<string | null>(null);
 
-    // Create dialog state
+    // Create dialog state (persisted defaults)
+    const savedDefaults = readPref<{
+        presetId?: string;
+        image?: string;
+        width?: number;
+        height?: number;
+        dpi?: number;
+        fps?: number;
+        gpuMode?: "host" | "guest";
+        memoryMb?: number;
+        cpus?: number;
+        unroot?: boolean;
+    }>("amc.redroid.createDefaults", {});
     const [createOpen, setCreateOpen] = useState(false);
     const [formName, setFormName] = useState("redroid-houdini");
-    const [selectedPresetId, setSelectedPresetId] = useState("a11-houdini-gapps");
-    const [formImage, setFormImage] = useState("erstt/redroid:11.0.0_houdini_litegapps_ChromeOS");
-    const [formWidth, setFormWidth] = useState(1280);
-    const [formHeight, setFormHeight] = useState(720);
-    const [formDpi, setFormDpi] = useState(240);
-    const [formFps, setFormFps] = useState(60);
-    const [formGpuMode, setFormGpuMode] = useState<"host" | "guest">("host");
+    const [selectedPresetId, setSelectedPresetId] = useState(savedDefaults.presetId || "a11-houdini-gapps");
+    const [formImage, setFormImage] = useState(savedDefaults.image || "erstt/redroid:11.0.0_houdini_litegapps_ChromeOS");
+    const [formWidth, setFormWidth] = useState(savedDefaults.width ?? 1600);
+    const [formHeight, setFormHeight] = useState(savedDefaults.height ?? 900);
+    const [formDpi, setFormDpi] = useState(savedDefaults.dpi ?? 240);
+    const [formFps, setFormFps] = useState(savedDefaults.fps ?? 60);
+    const [formGpuMode, setFormGpuMode] = useState<"host" | "guest">(savedDefaults.gpuMode || "host");
     const [formAdbPort, setFormAdbPort] = useState(5556);
-    const [formMemoryMb, setFormMemoryMb] = useState(0);
-    const [formCpus, setFormCpus] = useState(0);
-    const [formUnroot, setFormUnroot] = useState(true);
+    const [formMemoryMb, setFormMemoryMb] = useState(savedDefaults.memoryMb ?? 0);
+    const [formCpus, setFormCpus] = useState(savedDefaults.cpus ?? 0);
+    const [formUnroot, setFormUnroot] = useState(savedDefaults.unroot ?? true);
+
+    useEffect(() => {
+        writePref("amc.redroid.createDefaults", {
+            presetId: selectedPresetId,
+            image: formImage,
+            width: formWidth,
+            height: formHeight,
+            dpi: formDpi,
+            fps: formFps,
+            gpuMode: formGpuMode,
+            memoryMb: formMemoryMb,
+            cpus: formCpus,
+            unroot: formUnroot,
+        });
+    }, [selectedPresetId, formImage, formWidth, formHeight, formDpi, formFps, formGpuMode, formMemoryMb, formCpus, formUnroot]);
     const [submitting, setSubmitting] = useState(false);
     const [formError, setFormError] = useState<string | null>(null);
 

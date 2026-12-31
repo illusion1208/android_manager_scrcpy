@@ -5,6 +5,37 @@ import DeviceDetail from "./DeviceDetail";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
+import { readPref, writePref } from "@/lib/preferences";
+
+type QualityLevel = 'low' | 'medium' | 'high' | 'ultra';
+
+const QUALITY_LABELS: Record<QualityLevel, string> = {
+    low: 'Low (1Mbps/24fps)',
+    medium: 'Medium (4Mbps/30fps)',
+    high: 'High (8Mbps/60fps)',
+    ultra: 'Ultra (16Mbps/60fps)',
+};
+
+function isLocalBrowserHost(): boolean {
+    const h = window.location.hostname.trim().toLowerCase();
+    return (
+        h === 'localhost' ||
+        h === '127.0.0.1' ||
+        h.startsWith('192.168.') ||
+        h.startsWith('10.') ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
+        /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(h)
+    );
+}
+
+function computeRecommendedQuality(isLan: boolean, deviceCount: number): QualityLevel {
+    if (isLan) {
+        if (deviceCount <= 2) return 'high';
+        if (deviceCount <= 4) return 'medium';
+        return 'low';
+    }
+    return deviceCount <= 1 ? 'medium' : 'low';
+}
 
 function getGridClass(count: number) {
     if (count <= 1) {
@@ -29,8 +60,24 @@ function getGridClass(count: number) {
 export default function MultiDeviceView() {
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
-    const [syncTapEnabled, setSyncTapEnabled] = useState(true);
-    const [syncControlsEnabled, setSyncControlsEnabled] = useState(true);
+    const [syncTapEnabled, setSyncTapEnabled] = useState<boolean>(() => readPref("amc.multi.syncTap", true));
+    const [syncControlsEnabled, setSyncControlsEnabled] = useState<boolean>(() => readPref("amc.multi.syncControls", true));
+    const [isLanNetwork, setIsLanNetwork] = useState<boolean>(() => isLocalBrowserHost());
+    const [qualityOverride, setQualityOverride] = useState<'auto' | QualityLevel>(() =>
+        readPref<'auto' | QualityLevel>("amc.multi.quality", "auto"),
+    );
+
+    useEffect(() => {
+        writePref("amc.multi.syncTap", syncTapEnabled);
+    }, [syncTapEnabled]);
+
+    useEffect(() => {
+        writePref("amc.multi.syncControls", syncControlsEnabled);
+    }, [syncControlsEnabled]);
+
+    useEffect(() => {
+        writePref("amc.multi.quality", qualityOverride);
+    }, [qualityOverride]);
     const syncAdaptersRef = useState(() => new Map<string, {
         injectNormalizedTouch: (action: number, normalizedX: number, normalizedY: number) => void;
         triggerControlAction: (payload: { type: 'key' | 'screen_power'; keyCode?: number; screenPowerMode?: number }) => void;
@@ -50,7 +97,64 @@ export default function MultiDeviceView() {
         return Array.from(new Set([...fromRepeatedParams, ...fromCsv]));
     }, [searchParams]);
 
-    const [masterSerial, setMasterSerial] = useState("");
+    useEffect(() => {
+        if (isLocalBrowserHost()) {
+            setIsLanNetwork(true);
+            return;
+        }
+        let cancelled = false;
+        fetch("/api/devices/network-check")
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: { isHome?: boolean } | null) => {
+                if (!cancelled && typeof data?.isHome === "boolean") {
+                    setIsLanNetwork(data.isHome);
+                }
+            })
+            .catch(() => undefined);
+        return () => {
+            cancelled = true;
+        };
+    }, []);
+
+    const recommendedQuality = useMemo(
+        () => computeRecommendedQuality(isLanNetwork, Math.max(1, serials.length)),
+        [isLanNetwork, serials.length],
+    );
+    const effectiveQuality: QualityLevel = qualityOverride === 'auto' ? recommendedQuality : qualityOverride;
+
+    const [masterSerial, setMasterSerial] = useState<string>(() => readPref("amc.multi.masterSerial", ""));
+    const [displayNames, setDisplayNames] = useState<Record<string, string>>({});
+
+    useEffect(() => {
+        writePref("amc.multi.masterSerial", masterSerial);
+    }, [masterSerial]);
+
+    useEffect(() => {
+        let cancelled = false;
+        void Promise.all([
+            fetch("/api/redroid/instances").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+            fetch("/api/devices/aliases").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        ]).then(([redroidData, aliasData]) => {
+            if (cancelled) return;
+            const names: Record<string, string> = {};
+            if (redroidData?.success && Array.isArray(redroidData.instances)) {
+                for (const inst of redroidData.instances as Array<{ name: string; adbSerial?: string | null }>) {
+                    if (inst.adbSerial && inst.name) {
+                        names[inst.adbSerial] = inst.name;
+                    }
+                }
+            }
+            if (aliasData?.success && aliasData.aliases) {
+                for (const [k, v] of Object.entries(aliasData.aliases as Record<string, string>)) {
+                    if (v) names[k] = v;
+                }
+            }
+            setDisplayNames(names);
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, []);
 
     useEffect(() => {
         if (serials.length === 0) {
@@ -79,12 +183,12 @@ export default function MultiDeviceView() {
             return;
         }
 
-        if (![0, 1, 2].includes(payload.action)) {
+        if (![0, 1, 2].includes(payload.action) || payload.videoWidth <= 0 || payload.videoHeight <= 0) {
             return;
         }
 
-        const normalizedX = payload.videoWidth > 0 ? payload.pointerX / payload.videoWidth : 0;
-        const normalizedY = payload.videoHeight > 0 ? payload.pointerY / payload.videoHeight : 0;
+        const normalizedX = Math.max(0, Math.min(1, payload.pointerX / payload.videoWidth));
+        const normalizedY = Math.max(0, Math.min(1, payload.pointerY / payload.videoHeight));
 
         for (const serial of serials) {
             if (serial === payload.serial) {
@@ -142,11 +246,28 @@ export default function MultiDeviceView() {
                         <div className="min-w-0">
                             <div className="font-medium">Multi Device Control</div>
                             <div className="text-xs text-muted-foreground">
-                                {serials.length} device{serials.length === 1 ? "" : "s"} selected, default quality: Low
+                                {serials.length} thiết bị · {isLanNetwork ? "Mạng LAN" : "Mạng từ xa"} · Chất lượng:{" "}
+                                <strong>{QUALITY_LABELS[effectiveQuality]}</strong>
+                                {qualityOverride === 'auto' ? " (Tự động)" : " (Thủ công)"}
                             </div>
                         </div>
                     </div>
                     <div className="flex flex-wrap items-center justify-end gap-2">
+                        <div className="flex items-center gap-2 rounded-md border px-3 py-1.5">
+                            <span className="text-xs font-medium">Quality</span>
+                            <select
+                                value={qualityOverride}
+                                onChange={(e) => setQualityOverride(e.target.value as 'auto' | QualityLevel)}
+                                className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                                title="Chất lượng stream chung cho tất cả thiết bị"
+                            >
+                                <option value="auto">Auto ({QUALITY_LABELS[recommendedQuality]})</option>
+                                <option value="ultra">{QUALITY_LABELS.ultra}</option>
+                                <option value="high">{QUALITY_LABELS.high}</option>
+                                <option value="medium">{QUALITY_LABELS.medium}</option>
+                                <option value="low">{QUALITY_LABELS.low}</option>
+                            </select>
+                        </div>
                         <div className="flex items-center gap-2 rounded-md border px-3 py-1.5">
                             <span className="text-xs font-medium">Master</span>
                             <select
@@ -157,7 +278,7 @@ export default function MultiDeviceView() {
                                 <option value="">Any device</option>
                                 {serials.map((serial) => (
                                     <option key={serial} value={serial}>
-                                        {serial}
+                                        {displayNames[serial] ? `${displayNames[serial]} (${serial})` : serial}
                                     </option>
                                 ))}
                             </select>
@@ -189,15 +310,18 @@ export default function MultiDeviceView() {
                             <div key={serial} className="min-h-0 overflow-hidden rounded-lg border bg-background shadow-sm">
                                 <div className="flex h-full min-h-0 flex-col">
                                     <div className="flex items-center gap-2 border-b px-3 py-2">
-                                        <Smartphone className="h-4 w-4 text-muted-foreground" />
-                                        <code className="truncate text-xs">{serial}</code>
+                                        <Smartphone className="h-4 w-4 text-muted-foreground shrink-0" />
+                                        {displayNames[serial] && (
+                                            <span className="text-xs font-semibold truncate">{displayNames[serial]}</span>
+                                        )}
+                                        <code className="truncate text-xs text-muted-foreground">{serial}</code>
                                     </div>
                                     <div className="min-h-0 flex-1">
                                         <DeviceDetail
                                             serialOverride={serial}
                                             embedded
                                             autoQuality={false}
-                                            defaultQuality="low"
+                                            defaultQuality={effectiveQuality}
                                             onLiveTouchEvent={handleLiveTouchEvent}
                                             onControlAction={handleControlAction}
                                             registerSyncAdapter={registerSyncAdapter}

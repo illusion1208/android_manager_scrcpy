@@ -2,6 +2,7 @@ import { WebSocketTransport } from "@/server/transport/websocket-transport";
 import { Adb, AdbBanner } from "@yume-chan/adb";
 import {
     AndroidMotionEventAction,
+    AndroidMotionEventButton,
     AndroidKeyCode,
     AndroidKeyEventAction,
     AndroidScreenPowerMode,
@@ -26,10 +27,12 @@ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Card, CardContent, CardHeader } from '../components/ui/card';
 import { Spinner } from '../components/ui/spinner';
 import { Button } from '../components/ui/button';
-import { AlertCircle, ArrowLeft, Home, ChevronLeft, Square, Power, MonitorOff, MonitorPlay, Circle, StopCircle, Play, Trash2, X, RefreshCw, Pencil, Ellipsis, PauseCircle, Crosshair, Crop, PackagePlus, Upload, CheckCircle2, Volume2, VolumeX, LayoutGrid, Folder, Server } from 'lucide-react';
+import { AlertCircle, ArrowLeft, Home, ChevronLeft, Square, Power, MonitorOff, MonitorPlay, Circle, StopCircle, Play, Trash2, X, RefreshCw, Pencil, Ellipsis, PauseCircle, Crosshair, Crop, PackagePlus, Upload, CheckCircle2, Volume2, VolumeX, LayoutGrid, Folder, Server, Bot } from 'lucide-react';
 import { TouchControl } from './TouchControl';
 import { KeyboardControl } from './KeyboardControl';
 import { DeviceToolsPanel, type DeviceToolsMode } from './DeviceToolsPanel';
+import { DeviceAutoDrawer, type HautoRun } from '../hauto/DeviceAutoDrawer';
+import { readPref, writePref } from '../lib/preferences';
 import type { DeviceResponse } from '../types/device.types';
 import { isMobileDevice } from '../lib/device-detect';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../components/ui/dropdown-menu';
@@ -338,6 +341,54 @@ export default function DeviceDetail({
     const [toolsPanel, setToolsPanel] = useState<DeviceToolsMode>(
         !embedded && (initialPanelParam === 'apps' || initialPanelParam === 'files') ? initialPanelParam : null,
     );
+    const [autoDrawerOpen, setAutoDrawerOpen] = useState<boolean>(!embedded && initialPanelParam === 'auto');
+    const [hautoRun, setHautoRun] = useState<HautoRun | null>(null);
+    const [dismissedRunKey, setDismissedRunKey] = useState<string | null>(null);
+
+    const fetchHautoRun = useCallback(async () => {
+        if (!serial) return;
+        try {
+            const res = await fetch(`/api/hauto/runs/${encodeURIComponent(serial)}`);
+            if (!res.ok) return;
+            const data = await res.json() as { success?: boolean; run?: HautoRun | null };
+            if (data.success) {
+                setHautoRun(data.run ?? null);
+            }
+        } catch {
+            // ignore transient errors
+        }
+    }, [serial]);
+
+    useEffect(() => {
+        void fetchHautoRun();
+    }, [fetchHautoRun]);
+
+    const hautoIsActive = hautoRun?.state === 'running' || hautoRun?.state === 'paused';
+    useEffect(() => {
+        if (!serial || !hautoIsActive) return;
+        const timer = window.setInterval(() => {
+            void fetchHautoRun();
+        }, 2000);
+        return () => window.clearInterval(timer);
+    }, [serial, hautoIsActive, fetchHautoRun]);
+
+    const triggerHautoAction = useCallback(async (action: 'pause' | 'resume' | 'stop') => {
+        if (!serial) return;
+        try {
+            const res = await fetch(`/api/hauto/runs/${encodeURIComponent(serial)}/${action}`, { method: 'POST' });
+            const data = await res.json().catch(() => null) as { run?: HautoRun | null } | null;
+            if (data?.run !== undefined) {
+                setHautoRun(data.run);
+            } else {
+                await fetchHautoRun();
+            }
+        } catch {
+            // ignore
+        }
+    }, [serial, fetchHautoRun]);
+
+    const currentRunKey = hautoRun ? `${hautoRun.startedAt}:${hautoRun.state}:${hautoRun.finishedAt ?? ''}` : null;
+    const showHautoPill = Boolean(hautoRun && (hautoIsActive || currentRunKey !== dismissedRunKey));
     const isLikelyIpv4WithoutPort = typeof serial === "string" && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(serial);
 
     useEffect(() => {
@@ -588,8 +639,8 @@ export default function DeviceDetail({
     const framesCountRef = useRef(0);
 
     useEffect(() => {
-        uiOverlayOpenRef.current = showMacroList || showEditDialog || showImageSaveDialog || showSaveDialog || toolsPanel !== null;
-    }, [showMacroList, showEditDialog, showImageSaveDialog, showSaveDialog, toolsPanel]);
+        uiOverlayOpenRef.current = showMacroList || showEditDialog || showImageSaveDialog || showSaveDialog || toolsPanel !== null || autoDrawerOpen;
+    }, [showMacroList, showEditDialog, showImageSaveDialog, showSaveDialog, toolsPanel, autoDrawerOpen]);
 
     // Initial stats timer + stall detection
     useEffect(() => {
@@ -644,8 +695,25 @@ export default function DeviceDetail({
 
     // Quality presets
     type QualityLevel = 'low' | 'medium' | 'high' | 'ultra';
-    const [quality, setQuality] = useState<QualityLevel>(defaultQuality);
-    const [isAutoQualityResolved, setIsAutoQualityResolved] = useState(!autoQuality);
+    const [quality, setQuality] = useState<QualityLevel>(() => {
+        if (!embedded && autoQuality) {
+            const saved = readPref<QualityLevel | null>('amc.device.quality', null);
+            if (saved && ['low', 'medium', 'high', 'ultra'].includes(saved)) {
+                return saved;
+            }
+        }
+        return defaultQuality;
+    });
+    const [isAutoQualityResolved, setIsAutoQualityResolved] = useState(() => {
+        if (!autoQuality) return true;
+        if (!embedded) {
+            const saved = readPref<QualityLevel | null>('amc.device.quality', null);
+            if (saved && ['low', 'medium', 'high', 'ultra'].includes(saved)) {
+                return true;
+            }
+        }
+        return false;
+    });
     const qualityPresets: Record<QualityLevel, { bitRate: number; maxFps: number; label: string }> = {
         low: { bitRate: 1_000_000, maxFps: 24, label: 'Low (1Mbps/24fps)' },
         medium: { bitRate: 4_000_000, maxFps: 30, label: 'Medium (4Mbps/30fps)' },
@@ -764,12 +832,19 @@ export default function DeviceDetail({
     };
 
     useEffect(() => {
-        fetchMacros();
-
         if (!autoQuality) {
             setQuality(defaultQuality);
             setIsAutoQualityResolved(true);
             return;
+        }
+
+        if (!embedded) {
+            const saved = readPref<QualityLevel | null>('amc.device.quality', null);
+            if (saved && ['low', 'medium', 'high', 'ultra'].includes(saved)) {
+                setQuality(saved);
+                setIsAutoQualityResolved(true);
+                return;
+            }
         }
 
         // Auto-detect network quality
@@ -1530,18 +1605,30 @@ export default function DeviceDetail({
         x: number,
         y: number,
         controller: ScrcpyControlMessageWriter,
+        sizeOverride?: { width: number; height: number },
     ) => {
-        const logicalSize = getTouchScreenSize();
+        const refSize = latestTouchSizeRef.current;
+        const logicalSize = sizeOverride && sizeOverride.width > 0 && sizeOverride.height > 0
+            ? sizeOverride
+            : (refSize.width > 0 && refSize.height > 0 ? refSize : getTouchScreenSize());
+        if (logicalSize.width <= 0 || logicalSize.height <= 0) {
+            return;
+        }
+        const clampedX = Math.max(0, Math.min(logicalSize.width - 1, Math.round(x)));
+        const clampedY = Math.max(0, Math.min(logicalSize.height - 1, Math.round(y)));
+        const isUp = action === AndroidMotionEventAction.Up;
         await controller.injectTouch({
             pointerId: ScrcpyPointerId.Finger,
-            videoWidth: logicalSize.width || 1,
-            videoHeight: logicalSize.height || 1,
-            pointerX: x,
-            pointerY: y,
-            pressure: 1,
+            videoWidth: logicalSize.width,
+            videoHeight: logicalSize.height,
+            pointerX: clampedX,
+            pointerY: clampedY,
+            pressure: isUp ? 0 : 1,
             action,
-            actionButton: 0,
-            buttons: action === AndroidMotionEventAction.Up ? 0 : 1,
+            actionButton: action === AndroidMotionEventAction.Move
+                ? AndroidMotionEventButton.None
+                : AndroidMotionEventButton.Primary,
+            buttons: isUp ? 0 : AndroidMotionEventButton.Primary,
         } as any);
     };
 
@@ -1835,12 +1922,24 @@ export default function DeviceDetail({
                 }
 
                 const logicalSize = latestTouchSizeRef.current;
-                const x = Math.round((logicalSize.width || 1) * Math.max(0, Math.min(1, normalizedX)));
-                const y = Math.round((logicalSize.height || 1) * Math.max(0, Math.min(1, normalizedY)));
+                if (logicalSize.width <= 0 || logicalSize.height <= 0) {
+                    return;
+                }
+
+                const nx = Math.max(0, Math.min(1, normalizedX));
+                const ny = Math.max(0, Math.min(1, normalizedY));
+                const x = Math.max(0, Math.min(logicalSize.width - 1, Math.round(logicalSize.width * nx)));
+                const y = Math.max(0, Math.min(logicalSize.height - 1, Math.round(logicalSize.height * ny)));
+                const targetWidth = logicalSize.width;
+                const targetHeight = logicalSize.height;
 
                 syncTouchQueueRef.current = syncTouchQueueRef.current
                     .catch(() => undefined)
-                    .then(() => injectTouchActionAt(action, x, y, controllerRef.current!));
+                    .then(() => {
+                        const ctrl = controllerRef.current;
+                        if (!ctrl) return;
+                        return injectTouchActionAt(action, x, y, ctrl, { width: targetWidth, height: targetHeight });
+                    });
             },
             triggerControlAction: (payload) => {
                 if (payload.type === 'key' && typeof payload.keyCode === 'number') {
@@ -2568,6 +2667,9 @@ export default function DeviceDetail({
         if (nextQuality === quality) {
             return;
         }
+        if (!embedded) {
+            writePref('amc.device.quality', nextQuality);
+        }
         qualitySwitchPendingRef.current = true;
         setError(undefined);
         setIsLoading(true);
@@ -2725,63 +2827,90 @@ export default function DeviceDetail({
                         <Button
                             variant="ghost"
                             size="icon"
-                            onClick={() => (isFrameFrozen ? unfreezeFrame() : freezeCurrentFrame())}
-                            title={isFrameFrozen ? "Unfreeze Frame" : "Freeze Frame"}
-                            disabled={!isVideoLoaded}
-                            className="h-8 w-8 shrink-0 md:h-9 md:w-9"
+                            onClick={() => setAutoDrawerOpen(true)}
+                            title="Epic 7 Auto (H-Auto)"
+                            className="relative h-8 w-8 shrink-0 md:h-9 md:w-9 text-indigo-600 hover:text-indigo-700"
                         >
-                            <PauseCircle className={`h-4 w-4 ${isFrameFrozen ? 'text-yellow-500' : ''}`} />
-                        </Button>
-
-                        <Button
-                            variant="ghost"
-                            size="icon"
-                            onClick={(e) => toggleRecording(e)}
-                            title={isRecording ? "Stop Recording" : "Record Macro"}
-                            disabled={!isVideoLoaded || isPlaying}
-                            className={`h-8 w-8 shrink-0 md:h-9 md:w-9 ${isRecording ? "animate-pulse" : ""}`}
-                        >
-                            {isRecording ? (
-                                <StopCircle className="h-4 w-4 text-red-500" />
-                            ) : (
-                                <Circle className="h-4 w-4 text-red-500 fill-red-500" />
+                            <Bot className="h-4 w-4" />
+                            {hautoRun?.state === 'running' && (
+                                <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-500 animate-ping" />
+                            )}
+                            {hautoRun?.state === 'paused' && (
+                                <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500" />
                             )}
                         </Button>
 
-                        <Button
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => setShowMacroList(true)}
-                            title="Play Macro"
-                            disabled={!isVideoLoaded || isRecording || isPlaying}
-                            className="hidden h-8 w-8 shrink-0 md:inline-flex md:h-9 md:w-9"
-                        >
-                            <Play className="h-4 w-4" />
-                        </Button>
-                        {activeMacroRunId && (
-                            <>
-                                <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    onClick={() => void toggleMacroRunPause()}
-                                    title={activeMacroRunStatus === 'paused' ? 'Resume Macro' : 'Pause Macro'}
-                                    className="hidden h-8 w-8 shrink-0 md:inline-flex md:h-9 md:w-9"
+                        {showHautoPill && hautoRun && (
+                            <div
+                                className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                                    hautoRun.state === 'running'
+                                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                                        : hautoRun.state === 'paused'
+                                            ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                                            : hautoRun.state === 'failed'
+                                                ? 'border-destructive/40 bg-destructive/10 text-destructive'
+                                                : hautoRun.state === 'completed'
+                                                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                                                    : 'border-border bg-muted text-muted-foreground'
+                                }`}
+                            >
+                                <button
+                                    type="button"
+                                    onClick={() => setAutoDrawerOpen(true)}
+                                    className="inline-flex items-center gap-1.5 max-w-[180px] md:max-w-[300px] truncate text-left"
+                                    title={`${hautoRun.workflowName} (${hautoRun.state}): ${hautoRun.status}`}
                                 >
-                                    {activeMacroRunStatus === 'paused'
-                                        ? <Play className="h-4 w-4 text-emerald-600" />
-                                        : <PauseCircle className="h-4 w-4 text-amber-600" />}
-                                </Button>
-                                <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    onClick={() => void stopMacroRun()}
-                                    title="Stop Macro"
-                                    className="hidden h-8 w-8 shrink-0 md:inline-flex md:h-9 md:w-9 text-destructive hover:text-destructive"
-                                >
-                                    <StopCircle className="h-4 w-4" />
-                                </Button>
-                            </>
+                                    {hautoRun.state === 'running' && <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500 animate-pulse" />}
+                                    {hautoRun.state === 'paused' && <span className="h-2 w-2 shrink-0 rounded-full bg-amber-500" />}
+                                    {hautoRun.state === 'completed' && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
+                                    {hautoRun.state === 'failed' && <AlertCircle className="h-3.5 w-3.5 shrink-0" />}
+                                    <span className="truncate">
+                                        <strong>{hautoRun.workflowName}</strong>
+                                        {hautoRun.status ? ` · ${hautoRun.status}` : ''}
+                                    </span>
+                                </button>
+                                {hautoRun.state === 'running' && (
+                                    <button
+                                        type="button"
+                                        onClick={() => void triggerHautoAction('pause')}
+                                        title="Tạm dừng workflow"
+                                        className="rounded p-0.5 hover:bg-black/10"
+                                    >
+                                        <PauseCircle className="h-3.5 w-3.5 text-amber-600" />
+                                    </button>
+                                )}
+                                {hautoRun.state === 'paused' && (
+                                    <button
+                                        type="button"
+                                        onClick={() => void triggerHautoAction('resume')}
+                                        title="Tiếp tục workflow"
+                                        className="rounded p-0.5 hover:bg-black/10"
+                                    >
+                                        <Play className="h-3.5 w-3.5 text-emerald-600" />
+                                    </button>
+                                )}
+                                {hautoIsActive ? (
+                                    <button
+                                        type="button"
+                                        onClick={() => void triggerHautoAction('stop')}
+                                        title="Dừng workflow"
+                                        className="rounded p-0.5 hover:bg-black/10 text-destructive"
+                                    >
+                                        <StopCircle className="h-3.5 w-3.5" />
+                                    </button>
+                                ) : (
+                                    <button
+                                        type="button"
+                                        onClick={() => setDismissedRunKey(currentRunKey)}
+                                        title="Ẩn thông báo"
+                                        className="rounded p-0.5 opacity-70 hover:opacity-100"
+                                    >
+                                        <X className="h-3 w-3" />
+                                    </button>
+                                )}
+                            </div>
                         )}
+
                         <Button
                             variant="ghost"
                             size="icon"
@@ -2808,22 +2937,9 @@ export default function DeviceDetail({
                                 </Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
-                                <DropdownMenuItem onClick={() => setShowMacroList(true)} disabled={!isVideoLoaded || isRecording || isPlaying}>
-                                    <Play className="h-4 w-4" /> Play Macro
+                                <DropdownMenuItem onClick={() => setAutoDrawerOpen(true)}>
+                                    <Bot className="h-4 w-4 text-indigo-600" /> Epic 7 Auto
                                 </DropdownMenuItem>
-                                {activeMacroRunId && (
-                                    <>
-                                        <DropdownMenuItem onClick={() => void toggleMacroRunPause()}>
-                                            {activeMacroRunStatus === 'paused'
-                                                ? <Play className="h-4 w-4 text-emerald-600" />
-                                                : <PauseCircle className="h-4 w-4 text-amber-600" />}
-                                            {activeMacroRunStatus === 'paused' ? 'Resume Macro' : 'Pause Macro'}
-                                        </DropdownMenuItem>
-                                        <DropdownMenuItem onClick={() => void stopMacroRun()} className="text-destructive">
-                                            <StopCircle className="h-4 w-4" /> Stop Macro
-                                        </DropdownMenuItem>
-                                    </>
-                                )}
                                 <DropdownMenuItem onClick={toggleAudioMute} disabled={!isVideoLoaded || !audioAvailable}>
                                     {isMuted || !audioAvailable ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4 text-emerald-600" />}
                                     {!audioAvailable ? 'Audio Unavailable' : (isMuted ? 'Unmute Audio' : 'Mute Audio')}
@@ -2845,9 +2961,6 @@ export default function DeviceDetail({
                                 </DropdownMenuItem>
                                 <DropdownMenuItem onClick={() => setToolsPanel('files')}>
                                     <Folder className="h-4 w-4" /> File Manager
-                                </DropdownMenuItem>
-                                <DropdownMenuItem onClick={() => (isFrameFrozen ? unfreezeFrame() : freezeCurrentFrame())} disabled={!isVideoLoaded}>
-                                    <PauseCircle className="h-4 w-4" /> {isFrameFrozen ? "Unfreeze" : "Freeze Frame"}
                                 </DropdownMenuItem>
                             </DropdownMenuContent>
                         </DropdownMenu>
@@ -2941,8 +3054,8 @@ export default function DeviceDetail({
                                     style={{ touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none' }}
                                     onContextMenu={(e) => e.preventDefault()}
                                 >
-                                    {/* Keyboard Control - disabled when any dialog or frozen frame is open */}
-                                    <KeyboardControl client={scrcpyClientRef.current} enabled={isVideoLoaded && !showSaveDialog && !showMacroList && !showEditDialog && !showImageSaveDialog && !isFrameFrozen && toolsPanel === null} />
+                                    {/* Keyboard Control - disabled when any dialog or side drawer is open */}
+                                    <KeyboardControl client={scrcpyClientRef.current} enabled={isVideoLoaded && !showSaveDialog && !showMacroList && !showEditDialog && !showImageSaveDialog && !isFrameFrozen && toolsPanel === null && !autoDrawerOpen} />
 
                                     <TouchControl
                                         client={isFrameFrozen ? null : scrcpyClientRef.current}
@@ -3329,6 +3442,26 @@ export default function DeviceDetail({
                     onRequestInstallApk={() => {
                         setToolsPanel(null);
                         apkInputRef.current?.click();
+                    }}
+                />
+            )}
+
+            {/* Epic 7 Auto (H-Auto) Side Drawer */}
+            {serial && (
+                <DeviceAutoDrawer
+                    serial={serial}
+                    open={autoDrawerOpen}
+                    onRunUpdate={(nextRun) => {
+                        setHautoRun(nextRun);
+                        if (nextRun && (nextRun.state === 'running' || nextRun.state === 'paused')) {
+                            setDismissedRunKey(null);
+                        }
+                    }}
+                    onClose={() => {
+                        setAutoDrawerOpen(false);
+                        if (searchParams.has('panel')) {
+                            setSearchParams({}, { replace: true });
+                        }
                     }}
                 />
             )}

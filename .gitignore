@@ -47,3 +47,8 @@ adb-keys/
 /key.pem
 /.cursorignore
 /amc.iml
+hauto-data/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
