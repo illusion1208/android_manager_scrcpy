@@ -5,7 +5,9 @@ import cookie from "@fastify/cookie";
 import { config } from "./config.js";
 import { deviceRoutes } from "./routes/device.routes.js";
 import { adbRoutes } from "./routes/adb.routes.js";
+import { deviceToolsRoutes } from "./routes/device-tools.routes.js";
 import { macroRoutes } from "./routes/macro.routes.js";
+import { redroidRoutes } from "./routes/redroid.routes.js";
 import { prisma } from "./prisma.js";
 import fs from "fs";
 import path from "path";
@@ -46,6 +48,11 @@ await fastify.register(cookie, config.cookie);
 
 await fastify.register(cors, config.cors);
 
+// Allow streaming large APK/XAPK uploads directly to disk without buffering in RAM
+fastify.addContentTypeParser('application/octet-stream', (_request, payload, done) => {
+    done(null, payload);
+});
+
 // 添加安全头以支持 SharedArrayBuffer 和 AudioWorklet
 fastify.addHook('onRequest', async (_request, reply) => {
     reply.header('Cross-Origin-Opener-Policy', 'same-origin');
@@ -63,7 +70,7 @@ try {
 }
 
 // 健康检查
-fastify.get("/health", async () => {
+fastify.get("/health", async (_request, reply) => {
     try {
         await prisma.$queryRaw`SELECT 1`;
         return {
@@ -72,11 +79,11 @@ fastify.get("/health", async () => {
             uptime: process.uptime()
         };
     } catch (error) {
-        return {
+        return reply.code(503).send({
             status: "unhealthy",
             database: "disconnected",
             error: error instanceof Error ? error.message : "Unknown error"
-        };
+        });
     }
 });
 
@@ -114,11 +121,16 @@ await fastify.register(async (fastify) => {
 
 await fastify.register(async (fastify) => {
     await adbRoutes(fastify);
+    await deviceToolsRoutes(fastify);
 }, { prefix: "/api/adb" });
 
 await fastify.register(async (fastify) => {
     await macroRoutes(fastify);
 }, { prefix: "/api/macros" });
+
+await fastify.register(async (fastify) => {
+    await redroidRoutes(fastify);
+}, { prefix: "/api/redroid" });
 
 
 // 全局错误处理
@@ -153,9 +165,14 @@ try {
 
 // 优雅关闭
 const signals = ['SIGINT', 'SIGTERM'] as const;
+let isShuttingDown = false;
 
 for (const signal of signals) {
     process.on(signal, async () => {
+        if (isShuttingDown) {
+            return;
+        }
+        isShuttingDown = true;
         fastify.log.info(`Received ${signal}, starting graceful shutdown...`);
 
         try {

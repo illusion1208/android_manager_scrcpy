@@ -1,8 +1,8 @@
-import {adbGeneratePublicKey, type AdbCredentialStore} from "@yume-chan/adb";
-import {readFile, writeFile} from "node:fs/promises";
-import {hostname, userInfo} from "node:os";
-import {join} from "node:path";
-import {webcrypto} from "node:crypto";
+import { adbGeneratePublicKey, type AdbCredentialStore } from "@yume-chan/adb";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { hostname, userInfo } from "node:os";
+import { dirname, join } from "node:path";
+import { webcrypto } from "node:crypto";
 
 function derToPem(buffer: ArrayBuffer, label: string): string {
     const base64 = Buffer.from(buffer).toString("base64");
@@ -11,7 +11,7 @@ function derToPem(buffer: ArrayBuffer, label: string): string {
 }
 
 export class AdbNodeJsCredentialStore implements AdbCredentialStore {
-    readonly #name;
+    readonly #name: string;
 
     constructor(name = `${userInfo().username}@${hostname()}`) {
         this.#name = name;
@@ -24,7 +24,6 @@ export class AdbNodeJsCredentialStore implements AdbCredentialStore {
     #publicKeyPath() {
         return join("certs", "adbkey.pub");
     }
-
 
     async generateKey() {
         const cryptoKey = await webcrypto.subtle.generateKey(
@@ -40,10 +39,12 @@ export class AdbNodeJsCredentialStore implements AdbCredentialStore {
         );
         const pkcs8 = await webcrypto.subtle.exportKey("pkcs8", cryptoKey.privateKey);
         const privateKey = new Uint8Array(pkcs8);
-        const pubkey = `${Buffer.from(adbGeneratePublicKey(privateKey)).toString("base64")} ${this.#name}`
-        const prvkey = derToPem(pkcs8, "PRIVATE KEY")
-        await writeFile(this.#privateKeyPath(), prvkey);
-        await writeFile(this.#publicKeyPath(), pubkey);
+        const pubkey = `${Buffer.from(adbGeneratePublicKey(privateKey)).toString("base64")} ${this.#name}`;
+        const prvkey = derToPem(pkcs8, "PRIVATE KEY");
+
+        await mkdir(dirname(this.#privateKeyPath()), { recursive: true });
+        await writeFile(this.#privateKeyPath(), prvkey, { mode: 0o600 });
+        await writeFile(this.#publicKeyPath(), pubkey, { mode: 0o644 });
 
         return {
             buffer: privateKey,
@@ -52,15 +53,28 @@ export class AdbNodeJsCredentialStore implements AdbCredentialStore {
     }
 
     async #readPubKeyName() {
-        const content = await readFile(this.#publicKeyPath(), "utf8");
-        const pubKeyName = content.split(" ")[1];
-        return pubKeyName || `${userInfo().username}@${hostname()}`;
+        try {
+            const content = await readFile(this.#publicKeyPath(), "utf8");
+            const pubKeyName = content.trim().split(/\s+/)[1];
+            return pubKeyName || this.#name;
+        } catch {
+            return this.#name;
+        }
     }
 
     async* iterateKeys() {
-        const pem = await readFile(this.#privateKeyPath(), "utf8");
+        let pem: string;
+        try {
+            pem = await readFile(this.#privateKeyPath(), "utf8");
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+                return;
+            }
+            throw error;
+        }
+
         const content = pem.replace(/-----(BEGIN|END) PRIVATE KEY-----/g, "").replace(/\s+/g, "");
-        const privateKey = Buffer.from(content, "base64")
+        const privateKey = Buffer.from(content, "base64");
         yield {
             buffer: privateKey,
             name: await this.#readPubKeyName(),

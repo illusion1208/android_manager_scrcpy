@@ -1,5 +1,5 @@
-import {PromiseResolver, delay} from "@yume-chan/async";
-import {ReadableStream, WritableStream} from "@yume-chan/stream-extra";
+import { PromiseResolver, delay } from "@yume-chan/async";
+import { ReadableStream, WritableStream } from "@yume-chan/stream-extra";
 
 export interface WebSocketStreamOptions {
     protocols?: string;
@@ -34,6 +34,15 @@ export class WebSocketStream {
         this.#socket.binaryType = "arraybuffer";
 
         let opened = false;
+        let closedResolved = false;
+
+        const resolveClosed = (closeCode: number, reason: string) => {
+            if (closedResolved) {
+                return;
+            }
+            closedResolved = true;
+            this.#closed.resolve({ closeCode, reason });
+        };
 
         this.#socket.onopen = () => {
             opened = true;
@@ -52,7 +61,11 @@ export class WebSocketStream {
                         };
 
                         this.#socket.onerror = () => {
-                            controller.error(new Error("websocket error"));
+                            try {
+                                controller.error(new Error("websocket error"));
+                            } catch {
+                                // ignore
+                            }
                         };
 
                         this.#socket.onclose = (e) => {
@@ -61,32 +74,40 @@ export class WebSocketStream {
                             } catch {
                                 // ignore
                             }
-
-                            this.#closed.resolve({
-                                closeCode: e.code,
-                                reason: e.reason,
-                            });
+                            resolveClosed(e.code, e.reason);
                         };
                     },
                 }),
                 writable: new WritableStream({
                     write: async (chunk) => {
-                        while (this.#socket.bufferedAmount > 8 * 1024 * 1024) {
+                        while (this.#socket.readyState === WebSocket.OPEN && this.#socket.bufferedAmount > 8 * 1024 * 1024) {
                             await delay(10);
                         }
-
+                        if (this.#socket.readyState !== WebSocket.OPEN) {
+                            throw new Error("WebSocket is not open");
+                        }
                         this.#socket.send(chunk);
+                    },
+                    close: () => {
+                        if (this.#socket.readyState === WebSocket.OPEN || this.#socket.readyState === WebSocket.CONNECTING) {
+                            this.#socket.close();
+                        }
                     },
                 }),
             });
         };
 
         this.#socket.onerror = () => {
-            if (opened) {
-                return;
+            if (!opened) {
+                this.#opened.reject(new Error("websocket error"));
             }
+        };
 
-            this.#opened.reject(new Error("websocket error"));
+        this.#socket.onclose = (e) => {
+            if (!opened) {
+                this.#opened.reject(new Error(e.reason || `WebSocket closed (${e.code})`));
+            }
+            resolveClosed(e.code, e.reason);
         };
     }
 
@@ -101,6 +122,8 @@ export class WebSocketStream {
     }
 
     close(options?: WebSocketStreamCloseOptions) {
-        this.#socket.close(options?.closeCode, options?.reason);
+        if (this.#socket.readyState === WebSocket.OPEN || this.#socket.readyState === WebSocket.CONNECTING) {
+            this.#socket.close(options?.closeCode, options?.reason);
+        }
     }
 }

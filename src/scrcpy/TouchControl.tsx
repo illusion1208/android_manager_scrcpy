@@ -26,17 +26,18 @@ interface TouchControlProps {
 
 export function TouchControl({ client, screenWidth, screenHeight, rotation = 0, children, onTouchEvent }: TouchControlProps) {
     const containerRef = useRef<HTMLDivElement>(null);
+    const activePointersRef = useRef<Set<number>>(new Set());
 
     /**
      * 客户端坐标转设备坐标（支持旋转）
-     * @param clientX 浏览器客户端 X 坐标
-     * @param clientY 浏览器客户端 Y 坐标
-     * @returns 设备坐标 {x, y}
      */
     const clientPositionToDevicePosition = useCallback((clientX: number, clientY: number) => {
         if (!containerRef.current) return { x: 0, y: 0 };
 
         const viewRect = containerRef.current.getBoundingClientRect();
+        if (viewRect.width <= 0 || viewRect.height <= 0) {
+            return { x: 0, y: 0 };
+        }
 
         // 归一化坐标（0-1）
         const normalizedX = Math.max(0, Math.min(1, (clientX - viewRect.x) / viewRect.width));
@@ -44,25 +45,20 @@ export function TouchControl({ client, screenWidth, screenHeight, rotation = 0, 
 
         let deviceX: number, deviceY: number;
 
-        // 根据旋转角度转换坐标
         switch (rotation) {
             case 90:
-                // 顺时针旋转 90°
                 deviceX = screenWidth * normalizedY;
                 deviceY = screenHeight * (1 - normalizedX);
                 break;
             case 180:
-                // 旋转 180°
                 deviceX = screenWidth * (1 - normalizedX);
                 deviceY = screenHeight * (1 - normalizedY);
                 break;
             case 270:
-                // 顺时针旋转 270°（逆时针 90°）
                 deviceX = screenWidth * (1 - normalizedY);
                 deviceY = screenHeight * normalizedX;
                 break;
             default:
-                // 无旋转（0°）
                 deviceX = screenWidth * normalizedX;
                 deviceY = screenHeight * normalizedY;
         }
@@ -72,87 +68,95 @@ export function TouchControl({ client, screenWidth, screenHeight, rotation = 0, 
 
     // 注入触摸事件
     const injectTouch = (action: AndroidMotionEventAction, e: PointerEvent<HTMLDivElement>) => {
-        if (!client?.controller) return;
+        if (!client?.controller || screenWidth <= 0 || screenHeight <= 0) return;
 
         const { pointerType } = e;
-        let pointerId: bigint;
-        if (pointerType === "mouse") {
-            // Android 13 has bug with mouse injection
-            pointerId = ScrcpyPointerId.Finger;
-        } else {
-            pointerId = BigInt(e.pointerId);
-        }
+        const pointerId: bigint = pointerType === "mouse"
+            ? ScrcpyPointerId.Finger
+            : BigInt(e.pointerId);
 
         const { x, y } = clientPositionToDevicePosition(e.clientX, e.clientY);
 
         const touchMsg = {
-            action: action,
-            pointerId: pointerId,
+            action,
+            pointerId,
             videoWidth: screenWidth,
             videoHeight: screenHeight,
             pointerX: x,
             pointerY: y,
-            pressure: e.pressure,
-            actionButton: MOUSE_EVENT_BUTTON_TO_ANDROID_BUTTON[e.button],
-            buttons: e.buttons,
+            pressure: action === AndroidMotionEventAction.Up ? 0 : (e.pressure || 1),
+            actionButton: MOUSE_EVENT_BUTTON_TO_ANDROID_BUTTON[e.button] ?? AndroidMotionEventButton.None,
+            buttons: action === AndroidMotionEventAction.Up ? 0 : e.buttons,
         };
 
-        // 发送触摸事件（使用当前视频尺寸）
-        client.controller?.injectTouch(touchMsg);
-
-        // Call recording callback if provided
+        void client.controller.injectTouch(touchMsg);
         onTouchEvent?.(touchMsg);
     };
 
-    // 处理鼠标按下
     const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
         if (!client?.controller) return;
 
         e.preventDefault();
         e.stopPropagation();
 
-        e.currentTarget.setPointerCapture(e.pointerId);
+        activePointersRef.current.add(e.pointerId);
+        try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+            // Ignore capture errors on synthetic events
+        }
         injectTouch(AndroidMotionEventAction.Down, e);
     };
 
-    // 处理鼠标移动
     const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
         if (!client?.controller) return;
 
+        // Avoid flooding WebSocket with idle mouse hover moves when no button is pressed
+        if (!activePointersRef.current.has(e.pointerId) && e.buttons === 0) {
+            return;
+        }
+
         e.preventDefault();
         e.stopPropagation();
-        injectTouch(
-            e.buttons === 0
-                ? AndroidMotionEventAction.HoverMove
-                : AndroidMotionEventAction.Move,
-            e
-        );
+        injectTouch(AndroidMotionEventAction.Move, e);
     };
 
-    // 处理鼠标释放
-    const handlePointerUp = (e: PointerEvent<HTMLDivElement>) => {
-        if (!client?.controller) return;
+    const releasePointer = (e: PointerEvent<HTMLDivElement>) => {
+        if (!activePointersRef.current.has(e.pointerId)) {
+            return;
+        }
+        activePointersRef.current.delete(e.pointerId);
+        try {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+        } catch {
+            // Ignore release errors
+        }
 
         e.preventDefault();
         e.stopPropagation();
         injectTouch(AndroidMotionEventAction.Up, e);
     };
 
-    // 处理鼠标离开
     const handlePointerLeave = (e: PointerEvent<HTMLDivElement>) => {
-        if (!client?.controller) return;
-
-        e.preventDefault();
-        e.stopPropagation();
-        // Release the injected pointer, otherwise it will stuck at the last position.
-        injectTouch(AndroidMotionEventAction.HoverExit, e);
-        injectTouch(AndroidMotionEventAction.Up, e);
+        // Only release if this pointer was actually pressed down (prevents phantom Up events on hover exit)
+        if (!activePointersRef.current.has(e.pointerId)) {
+            return;
+        }
+        releasePointer(e);
     };
 
-    // 处理右键菜单
     const handleContextMenu = (e: MouseEvent<HTMLDivElement>) => {
         e.preventDefault();
     };
+
+    useEffect(() => {
+        const activePointers = activePointersRef.current;
+        return () => {
+            activePointers.clear();
+        };
+    }, [client]);
 
     // 使用原生事件监听器处理 wheel，设置 passive: false
     useEffect(() => {
@@ -160,16 +164,14 @@ export function TouchControl({ client, screenWidth, screenHeight, rotation = 0, 
         if (!container) return;
 
         const handleWheel = (e: WheelEvent) => {
-            if (!client?.controller) return;
+            if (!client?.controller || screenWidth <= 0 || screenHeight <= 0) return;
 
             e.preventDefault();
             e.stopPropagation();
 
-            // 使用统一的坐标转换方法
             const { x, y } = clientPositionToDevicePosition(e.clientX, e.clientY);
 
-            // 使用当前视频尺寸
-            client.controller?.injectScroll({
+            void client.controller.injectScroll({
                 videoWidth: screenWidth,
                 videoHeight: screenHeight,
                 pointerX: x,
@@ -200,8 +202,8 @@ export function TouchControl({ client, screenWidth, screenHeight, rotation = 0, 
             }}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerUp}
+            onPointerUp={releasePointer}
+            onPointerCancel={releasePointer}
             onPointerLeave={handlePointerLeave}
             onContextMenu={handleContextMenu}
         >
@@ -209,4 +211,3 @@ export function TouchControl({ client, screenWidth, screenHeight, rotation = 0, 
         </div>
     );
 }
-

@@ -192,7 +192,7 @@ export class ImageMatchWorkerPool {
 
                 state.current.task.reject(new Error("Image match worker timed out"));
                 state.current = undefined;
-                state.busy = false;
+                // Keep state.busy = true while terminating so #dispatch() cannot schedule onto a dying worker
 
                 const index = this.#states.indexOf(state);
                 void state.worker.terminate().catch(() => undefined).finally(() => {

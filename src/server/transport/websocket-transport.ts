@@ -51,6 +51,9 @@ export class WebSocketTransport implements AdbTransport {
         );
         const open = await socket.opened;
         this.#sockets.add(socket);
+        void socket.closed.finally(() => {
+            this.#sockets.delete(socket);
+        });
         const writer = open.writable.getWriter();
         return {
             service,

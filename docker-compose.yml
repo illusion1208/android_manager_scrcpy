@@ -8,15 +8,21 @@ services:
     network_mode: host
     # Privileged mode is required for USB device access
     privileged: true
+    devices:
+      - /dev/dri:/dev/dri
     volumes:
       - ./certs:/app/certs
       - ./prisma/dev.db:/app/prisma/dev.db
       - ./prisma/macro-assets:/app/prisma/macro-assets
       - ./adb-keys:/root/.android
       - /dev/bus/usb:/dev/bus/usb
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${REDROID_HOST_ROOT:-./redroid-data}:/host-redroid
     environment:
       - NODE_ENV=production
       - LOG_LEVEL=info
+      - REDROID_HOST_DATA_DIR=${REDROID_HOST_DATA_DIR:-/var/lib/redroid/instances}
+      - REDROID_CONTAINER_DATA_DIR=/host-redroid/instances
     # If using host network, ports mapping is ignored, but helpful for documentation
     # ports:
     #   - "8080:8080"

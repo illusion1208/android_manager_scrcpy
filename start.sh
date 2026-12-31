@@ -9,7 +9,7 @@ ADB_PID=$!
 echo "Waiting for ADB server to initialize..."
 sleep 3
 
-if ps -p $ADB_PID > /dev/null; then
+if kill -0 "$ADB_PID" 2>/dev/null; then
     echo "ADB server is running (PID $ADB_PID)."
 else
     echo "ADB server failed to start. Logs:"

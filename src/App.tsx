@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrowserRouter as Router, Routes, Route, useNavigate } from 'react-router-dom'
-import { Smartphone, AlertCircle, ArrowUpRightIcon, Terminal, Folder, Plus, FileCode2, BookText, RefreshCw } from 'lucide-react'
+import { Smartphone, AlertCircle, Plus, FileCode2, BookText, RefreshCw, Trash2, Server, LayoutGrid, Folder } from 'lucide-react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './components/ui/table'
 import { Skeleton } from './components/ui/skeleton'
@@ -18,6 +18,7 @@ const DeviceDetail = lazy(() => import('./scrcpy/DeviceDetail'));
 const MultiDeviceView = lazy(() => import('./scrcpy/MultiDeviceView'));
 const MacroEditor = lazy(() => import('./macro/MacroEditor'));
 const MacroScriptDocs = lazy(() => import('./macro/MacroScriptDocs'));
+const RedroidManager = lazy(() => import('./redroid/RedroidManager'));
 
 function RouteFallback() {
     return (
@@ -70,7 +71,25 @@ function DeviceList() {
     const [connectError, setConnectError] = useState<string | null>(null);
     const [selectedSerials, setSelectedSerials] = useState<string[]>([]);
     const [reconnectingSerials, setReconnectingSerials] = useState<string[]>([]);
+    const [redroidSummary, setRedroidSummary] = useState<{ running: number; total: number } | null>(null);
     const reconnectCooldownRef = useRef<Map<string, number>>(new Map());
+
+    useEffect(() => {
+        let cancelled = false;
+        fetch('/api/redroid/instances')
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: { success?: boolean; instances?: Array<{ running?: boolean }> } | null) => {
+                if (cancelled || !data?.success || !Array.isArray(data.instances)) return;
+                setRedroidSummary({
+                    running: data.instances.filter((i) => i.running).length,
+                    total: data.instances.length,
+                });
+            })
+            .catch(() => undefined);
+        return () => {
+            cancelled = true;
+        };
+    }, []);
 
     useEffect(() => {
         let socket: WebSocket | null = null;
@@ -173,7 +192,28 @@ function DeviceList() {
 
     const isIpPortAddress = (value: string) => /^\s*[^:\s]+:\d+\s*$/.test(value);
     const isWirelessDevice = (device: DeviceBasicInfo) => isIpPortAddress(device.serial);
-    const offlineWirelessDevices = filteredDevices.filter((device) => isWirelessDevice(device) && device.state !== 'device');
+    const offlineWirelessDevices = useMemo(
+        () => filteredDevices.filter((device) => isIpPortAddress(device.serial) && device.state !== 'device'),
+        [filteredDevices],
+    );
+
+    const deleteRegisteredDevice = async (serial: string) => {
+        if (!confirm(`Xóa thiết bị offline "${serial}" khỏi danh sách?`)) {
+            return;
+        }
+        try {
+            const res = await fetch(`/api/devices/registered/${encodeURIComponent(serial)}`, {
+                method: 'DELETE',
+            });
+            if (!res.ok) {
+                const data = await res.json().catch(() => null) as { message?: string } | null;
+                throw new Error(data?.message || `Delete failed (${res.status})`);
+            }
+            setDevices((prev) => prev.filter((d) => !(d.serial === serial && (d.transportId ?? -1) < 0)));
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to delete device');
+        }
+    };
 
     const reconnectWirelessDevice = async (address: string, mode: 'manual' | 'auto' = 'manual') => {
         if (!isIpPortAddress(address) || reconnectingSerials.includes(address)) {
@@ -319,7 +359,7 @@ function DeviceList() {
         <div className="container mx-auto p-6 max-w-7xl space-y-4">
             <Card>
                 <CardHeader>
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
                         <div>
                             <CardTitle className="flex items-center gap-2">
                                 <span>Device Management</span>
@@ -331,7 +371,20 @@ function DeviceList() {
                                 ADB devices connected to the server
                             </CardDescription>
                         </div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                                size="sm"
+                                className="bg-emerald-600 text-white hover:bg-emerald-700"
+                                onClick={() => navigate('/redroid')}
+                            >
+                                <Server className="h-4 w-4 mr-2" />
+                                Quản lý Redroid
+                                {redroidSummary && (
+                                    <span className="ml-1.5 rounded-full bg-white/20 px-1.5 py-0.2 text-[11px] font-semibold">
+                                        {redroidSummary.running}/{redroidSummary.total}
+                                    </span>
+                                )}
+                            </Button>
                             <Button variant="outline" size="sm" onClick={() => navigate('/macro-docs')}>
                                 <BookText className="h-4 w-4 mr-2" />
                                 Macro Docs
@@ -497,10 +550,24 @@ function DeviceList() {
                                                 >
                                                     <Smartphone className="h-4 w-4" />
                                                 </Button>
-                                                <Button variant="outline" size="icon" className="h-8 w-8">
-                                                    <Terminal className="h-4 w-4" />
+                                                <Button
+                                                    variant="outline"
+                                                    size="icon"
+                                                    className="h-8 w-8"
+                                                    disabled={(device.transportId ?? -1) < 0 || device.state !== 'device'}
+                                                    title="App Manager"
+                                                    onClick={() => navigate(`/device/${encodeURIComponent(device.serial)}?panel=apps`)}
+                                                >
+                                                    <LayoutGrid className="h-4 w-4" />
                                                 </Button>
-                                                <Button variant="outline" size="icon" className="h-8 w-8">
+                                                <Button
+                                                    variant="outline"
+                                                    size="icon"
+                                                    className="h-8 w-8"
+                                                    disabled={(device.transportId ?? -1) < 0 || device.state !== 'device'}
+                                                    title="File Manager"
+                                                    onClick={() => navigate(`/device/${encodeURIComponent(device.serial)}?panel=files`)}
+                                                >
                                                     <Folder className="h-4 w-4" />
                                                 </Button>
                                                 {isWirelessDevice(device) && device.state !== 'device' && (
@@ -513,6 +580,17 @@ function DeviceList() {
                                                         disabled={reconnectingSerials.includes(device.serial)}
                                                     >
                                                         <RefreshCw className={`h-4 w-4 ${reconnectingSerials.includes(device.serial) ? 'animate-spin' : ''}`} />
+                                                    </Button>
+                                                )}
+                                                {(device.transportId ?? -1) < 0 && (
+                                                    <Button
+                                                        variant="outline"
+                                                        size="icon"
+                                                        className="h-8 w-8 text-destructive hover:text-destructive"
+                                                        title="Remove offline device from saved list"
+                                                        onClick={() => void deleteRegisteredDevice(device.serial)}
+                                                    >
+                                                        <Trash2 className="h-4 w-4" />
                                                     </Button>
                                                 )}
                                             </div>
@@ -554,20 +632,15 @@ function DeviceList() {
                                 <EmptyDescription>Please ensure usage of ADB or refresh the page</EmptyDescription>
                             </EmptyHeader>
                             <EmptyContent>
-                                <div className="flex gap-2">
+                                <div className="flex flex-wrap justify-center gap-2">
+                                    <Button className="bg-emerald-600 text-white hover:bg-emerald-700" onClick={() => navigate('/redroid')}>
+                                        <Server className="h-4 w-4 mr-2" />
+                                        Quản lý Redroid
+                                    </Button>
                                     <Button onClick={() => window.location.reload()}>Refresh</Button>
-                                    <Button variant="outline">Connection Guide</Button>
+                                    <Button variant="outline" onClick={() => setDialogOpen(true)}>Add Device</Button>
                                 </div>
                             </EmptyContent>
-                            <Button
-                                variant="link"
-                                asChild
-                                className="text-muted-foreground"
-                                size="sm">
-                                <a href="#">
-                                    Learn More <ArrowUpRightIcon />
-                                </a>
-                            </Button>
                         </Empty>
                     )}
                 </CardContent>
@@ -586,6 +659,7 @@ function App() {
                 <Route path="/devices" element={<LazyRoute><MultiDeviceView /></LazyRoute>} />
                 <Route path="/macro-editor" element={<LazyRoute><MacroEditor /></LazyRoute>} />
                 <Route path="/macro-docs" element={<LazyRoute><MacroScriptDocs /></LazyRoute>} />
+                <Route path="/redroid" element={<LazyRoute><RedroidManager /></LazyRoute>} />
             </Routes>
         </Router>
     )

@@ -216,15 +216,21 @@ export function KeyboardControl({ client, enabled }: KeyboardControlProps) {
             }
         };
 
+        const handleBlur = () => {
+            void keyboard.reset();
+        };
+
         // Add global keyboard listeners
         window.addEventListener('keydown', handleKeyDown);
         window.addEventListener('keyup', handleKeyUp);
+        window.addEventListener('blur', handleBlur);
 
         return () => {
             // Cleanup
             window.removeEventListener('keydown', handleKeyDown);
             window.removeEventListener('keyup', handleKeyUp);
-            keyboard.reset();
+            window.removeEventListener('blur', handleBlur);
+            void keyboard.reset();
             keyboard.dispose();
             keyboardInjectorRef.current = null;
         };

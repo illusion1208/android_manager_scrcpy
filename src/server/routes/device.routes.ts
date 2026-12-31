@@ -11,6 +11,7 @@ import { isHomeHostname, isHomeNetwork } from "../utils/network.utils.js";
 export async function deviceRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
     let cachedServerPublicIps: string[] = [];
     let cachedServerPublicIpsAt = 0;
+    let inFlightPublicIpLookup: Promise<string[]> | null = null;
 
     const normalizeIp = (value: string) => {
         const trimmed = value.trim();
@@ -66,34 +67,55 @@ export async function deviceRoutes(fastify: FastifyInstance, prisma: PrismaClien
         if (cachedServerPublicIps.length > 0 && now - cachedServerPublicIpsAt < config.network.publicIpCacheMs) {
             return cachedServerPublicIps;
         }
-
-        const configuredIps = config.network.homePublicIps.map(normalizeIp);
-        const discoveredIps = new Set<string>(configuredIps);
-
-        for (const endpoint of ["https://api.ipify.org", "https://ipv4.icanhazip.com"]) {
-            try {
-                const ip = await fetchServerPublicIp(endpoint);
-                if (ip) {
-                    discoveredIps.add(ip);
-                }
-            } catch (error) {
-                fastify.log.warn({ error, endpoint }, "Failed to resolve server public IP");
-            }
+        if (inFlightPublicIpLookup) {
+            return await inFlightPublicIpLookup;
         }
 
-        cachedServerPublicIps = Array.from(discoveredIps);
-        cachedServerPublicIpsAt = now;
-        return cachedServerPublicIps;
+        inFlightPublicIpLookup = (async () => {
+            const configuredIps = config.network.homePublicIps.map(normalizeIp);
+            const discoveredIps = new Set<string>(configuredIps);
+
+            const results = await Promise.allSettled(
+                ["https://api.ipify.org", "https://ipv4.icanhazip.com"].map(async (endpoint) => {
+                    try {
+                        return await fetchServerPublicIp(endpoint);
+                    } catch (error) {
+                        fastify.log.warn({ error, endpoint }, "Failed to resolve server public IP");
+                        return "";
+                    }
+                })
+            );
+
+            for (const result of results) {
+                if (result.status === "fulfilled" && result.value) {
+                    discoveredIps.add(result.value);
+                }
+            }
+
+            cachedServerPublicIps = Array.from(discoveredIps);
+            cachedServerPublicIpsAt = Date.now();
+            return cachedServerPublicIps;
+        })().finally(() => {
+            inFlightPublicIpLookup = null;
+        });
+
+        return await inFlightPublicIpLookup;
     };
 
     // Network check endpoint
-    fastify.get("/network-check", async (request, reply) => {
+    fastify.get("/network-check", async (request) => {
         const clientIp = normalizeIp(resolveClientIp(request));
         const requestHostname = resolveRequestHostname(request);
-        const homePublicIps = await resolveHomePublicIps();
         const isHomeByClientIp = isHomeNetwork(clientIp);
         const isHomeByHostname = isHomeHostname(requestHostname);
-        const isHomeByPublicIp = homePublicIps.includes(clientIp);
+
+        // Short-circuit: skip external public IP lookups when client is already confirmed on LAN
+        let homePublicIps: string[] = cachedServerPublicIps;
+        let isHomeByPublicIp = false;
+        if (!isHomeByClientIp && !isHomeByHostname) {
+            homePublicIps = await resolveHomePublicIps();
+            isHomeByPublicIp = homePublicIps.includes(clientIp);
+        }
         const isHome = isHomeByClientIp || isHomeByHostname || isHomeByPublicIp;
 
         return {
@@ -217,6 +239,39 @@ export async function deviceRoutes(fastify: FastifyInstance, prisma: PrismaClien
             return reply.code(500).send({
                 success: false,
                 message: "Internal server error"
+            });
+        }
+    });
+
+    // Delete a stored/offline device from the database
+    fastify.delete("/registered/:serial", {
+        schema: {
+            params: {
+                type: "object",
+                required: ["serial"],
+                properties: {
+                    serial: { type: "string", minLength: 1 },
+                },
+            },
+        },
+    }, async (request: FastifyRequest<{ Params: { serial: string } }>, reply) => {
+        const serial = decodeURIComponent(request.params.serial).trim();
+        try {
+            const deleted = await prisma.device.deleteMany({
+                where: { serial_no: serial },
+            });
+            if (deleted.count === 0) {
+                return reply.code(404).send({
+                    success: false,
+                    message: "Registered device not found",
+                });
+            }
+            return { success: true, serial };
+        } catch (error) {
+            request.log.error({ error, serial }, "Failed to delete registered device");
+            return reply.code(500).send({
+                success: false,
+                message: "Failed to delete registered device",
             });
         }
     });

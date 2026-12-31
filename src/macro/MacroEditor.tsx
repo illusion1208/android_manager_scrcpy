@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, BookText, Copy, GripVertical, PauseCircle, Play, Plus, Save, Trash2, Upload } from "lucide-react";
+import { ArrowLeft, BookText, Copy, GripVertical, PauseCircle, Play, Plus, Save, StopCircle, Trash2, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -32,7 +32,7 @@ interface DeviceBasicInfo {
     model?: string;
     transportId?: number;
 }
-type MacroRunStatus = "queued" | "running" | "paused" | "completed" | "failed";
+type MacroRunStatus = "queued" | "running" | "paused" | "completed" | "failed" | "stopped";
 type MacroRunLogEntry = {
     at: string;
     message: string;
@@ -69,6 +69,16 @@ export default function MacroEditor() {
     const splitLayoutRef = useRef<HTMLDivElement | null>(null);
     const activeResizePointerIdRef = useRef<number | null>(null);
     const runLogViewportRef = useRef<HTMLDivElement | null>(null);
+    const pollTimerRef = useRef<number | null>(null);
+
+    useEffect(() => {
+        return () => {
+            if (pollTimerRef.current) {
+                window.clearInterval(pollTimerRef.current);
+                pollTimerRef.current = null;
+            }
+        };
+    }, []);
     const [macros, setMacros] = useState<Macro[]>([]);
     const [assets, setAssets] = useState<MacroAsset[]>([]);
     const [devices, setDevices] = useState<DeviceBasicInfo[]>([]);
@@ -106,14 +116,20 @@ export default function MacroEditor() {
 
     const fetchMacros = async () => {
         const res = await fetch("/api/macros");
+        if (!res.ok) return;
         const data = await res.json();
-        setMacros(data);
+        if (Array.isArray(data)) {
+            setMacros(data);
+        }
     };
 
     const fetchAssets = async () => {
         const res = await fetch(`/api/macros/assets?ts=${Date.now()}`, { cache: "no-store" });
+        if (!res.ok) return;
         const data = await res.json();
-        setAssets(data);
+        if (Array.isArray(data)) {
+            setAssets(data);
+        }
     };
 
     const syncOnlineDevices = (data: DeviceBasicInfo[]) => {
@@ -554,12 +570,16 @@ export default function MacroEditor() {
                 const startedAt = Date.now();
                 let pausedAt = 0;
                 let totalPausedMs = 0;
+                if (pollTimerRef.current) {
+                    window.clearInterval(pollTimerRef.current);
+                }
                 const timer = window.setInterval(async () => {
                     try {
                         const res = await fetch(`/api/macros/run/${startData.runId}`);
                         const data = await res.json().catch(() => null) as { status?: MacroRunStatus; message?: string; error?: string; logs?: MacroRunLogEntry[] } | null;
                         if (!res.ok || !data) {
                             window.clearInterval(timer);
+                            pollTimerRef.current = null;
                             reject(new Error(data?.error || `Failed to poll run (${res.status})`));
                             return;
                         }
@@ -584,22 +604,27 @@ export default function MacroEditor() {
                             setStatus(data.message || "Running on server...");
                             if (data.status !== "paused" && Date.now() - startedAt - totalPausedMs > 180000) {
                                 window.clearInterval(timer);
+                                pollTimerRef.current = null;
+                                void fetch(`/api/macros/run/${startData.runId}/stop`, { method: "POST" }).catch(() => undefined);
                                 reject(new Error("Script run timed out"));
                             }
                             return;
                         }
                         window.clearInterval(timer);
-                        if (data.status === "completed") {
-                            setStatus(data.message || "Script test completed");
+                        pollTimerRef.current = null;
+                        if (data.status === "completed" || data.status === "stopped") {
+                            setStatus(data.message || (data.status === "stopped" ? "Stopped" : "Script test completed"));
                             resolve();
                             return;
                         }
                         reject(new Error(data.message || "Script run failed"));
                     } catch (error) {
                         window.clearInterval(timer);
+                        pollTimerRef.current = null;
                         reject(error instanceof Error ? error : new Error("Script run failed"));
                     }
                 }, 1000);
+                pollTimerRef.current = timer;
             });
         } catch (error) {
             const failureMessage = error instanceof Error ? error.message : "Script test failed";
@@ -610,6 +635,23 @@ export default function MacroEditor() {
             setTestBusy(false);
             setActiveRunId(null);
             setActiveRunStatus(null);
+        }
+    };
+
+    const stopActiveRun = async () => {
+        if (!activeRunId) return;
+        try {
+            const response = await fetch(`/api/macros/run/${activeRunId}/stop`, { method: "POST" });
+            if (!response.ok) {
+                const data = await response.json().catch(() => null) as { error?: string } | null;
+                throw new Error(data?.error || `Failed to stop run (${response.status})`);
+            }
+            setActiveRunStatus("stopped");
+            setRunLogStatus("stopped");
+            setRunLogMessage("Stopped by user");
+            setStatus("Stopped");
+        } catch (error) {
+            setStatus(error instanceof Error ? error.message : "Failed to stop run");
         }
     };
 
@@ -714,12 +756,17 @@ export default function MacroEditor() {
                         <Play className="h-4 w-4 mr-2" /> {testBusy ? "Testing..." : "Test Script"}
                     </Button>
                     {activeRunId && (
-                        <Button variant="outline" onClick={() => void toggleActiveRunPause()} disabled={!activeRunStatus}>
-                            {activeRunStatus === "paused"
-                                ? <Play className="h-4 w-4 mr-2" />
-                                : <PauseCircle className="h-4 w-4 mr-2" />}
-                            {activeRunStatus === "paused" ? "Resume" : "Pause"}
-                        </Button>
+                        <>
+                            <Button variant="outline" onClick={() => void toggleActiveRunPause()} disabled={!activeRunStatus}>
+                                {activeRunStatus === "paused"
+                                    ? <Play className="h-4 w-4 mr-2" />
+                                    : <PauseCircle className="h-4 w-4 mr-2" />}
+                                {activeRunStatus === "paused" ? "Resume" : "Pause"}
+                            </Button>
+                            <Button variant="outline" className="text-destructive hover:text-destructive" onClick={() => void stopActiveRun()}>
+                                <StopCircle className="h-4 w-4 mr-2" /> Stop
+                            </Button>
+                        </>
                     )}
                     <Button onClick={() => void saveMacro()} disabled={busy}>
                         <Save className="h-4 w-4 mr-2" /> {busy ? "Saving..." : "Save"}
@@ -892,7 +939,7 @@ export default function MacroEditor() {
                     </CardContent>
                 </Card>
 
-                <Card className="lg:col-span-12">
+                <Card className="lg:col-span-3">
                     <CardHeader>
                         <CardTitle>Image Assets</CardTitle>
                         <CardDescription>Upload template, copy URL, test match</CardDescription>

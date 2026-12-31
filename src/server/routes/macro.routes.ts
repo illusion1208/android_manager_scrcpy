@@ -11,16 +11,19 @@ import { AdbDaemonDirectSocketsDevice } from "../transport/adb-daemon-direct-soc
 import { AdbNodeJsCredentialStore } from "../credential-store";
 import { prisma } from "../prisma.js";
 import { ImageMatchWorkerPool, type ImageMatchWorkerPayload } from "../services/image-match-worker-pool.js";
+import { toUsablePngBuffer } from "../utils/png.utils.js";
 import { parseMacroScript, type MacroScriptCondition, type MacroScriptNode } from "../../shared/macro-script.js";
 
 const credentialStore = new AdbNodeJsCredentialStore();
 const templatePngCache = new Map<string, Buffer>();
 const imageBestScaleCache = new Map<string, number>();
+const MAX_TEMPLATE_CACHE_SIZE = 100;
+const MAX_SCALE_CACHE_SIZE = 500;
 const imageMatchWorkerPool = new ImageMatchWorkerPool();
 const MACRO_RUN_RETENTION_MS = 15 * 60 * 1000;
 const MAX_MACRO_RUNS = 200;
 const MAX_MACRO_LOG_ENTRIES = 400;
-type MacroRunStatus = "queued" | "running" | "paused" | "completed" | "failed";
+type MacroRunStatus = "queued" | "running" | "paused" | "completed" | "failed" | "stopped";
 type MacroRunLogEntry = {
     at: string;
     message: string;
@@ -28,8 +31,42 @@ type MacroRunLogEntry = {
 
 type MacroRunControl = {
     paused: boolean;
+    cancelled: boolean;
     resumeResolvers: Set<() => void>;
 };
+
+class MacroStoppedError extends Error {
+    constructor() {
+        super("Stopped by user");
+        this.name = "MacroStoppedError";
+    }
+}
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, maxSize: number) {
+    if (cache.has(key)) {
+        cache.delete(key);
+    } else if (cache.size >= maxSize) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) {
+            cache.delete(oldestKey);
+        }
+    }
+    cache.set(key, value);
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    });
+    try {
+        return await Promise.race([promise, timeoutPromise]);
+    } finally {
+        if (timer) {
+            clearTimeout(timer);
+        }
+    }
+}
 type MacroExecutionSignal =
     | { type: "goto"; label: string }
     | { type: "break" }
@@ -51,6 +88,7 @@ const macroRunControls = new Map<string, MacroRunControl>();
 function createMacroRunControl(): MacroRunControl {
     return {
         paused: false,
+        cancelled: false,
         resumeResolvers: new Set(),
     };
 }
@@ -104,28 +142,6 @@ function parseMacroId(id: string): number | null {
     return parsed;
 }
 
-function normalizePngLineEndings(buffer: Uint8Array): Buffer {
-    const normalized: number[] = [];
-    for (let i = 0; i < buffer.length; i++) {
-        if (buffer[i] === 0x0d && buffer[i + 1] === 0x0a) {
-            normalized.push(0x0a);
-            i++;
-        } else {
-            normalized.push(buffer[i]);
-        }
-    }
-    return Buffer.from(normalized);
-}
-
-function isValidPng(buffer: Buffer): boolean {
-    try {
-        PNG.sync.read(buffer);
-        return true;
-    } catch {
-        return false;
-    }
-}
-
 function hexToRgb(hex: string) {
     return {
         r: Number.parseInt(hex.slice(1, 3), 16),
@@ -164,20 +180,6 @@ function extractPngBufferFromDataUrl(dataUrl: string): Buffer {
 
 function decodePngDataUrl(dataUrl: string): PNG {
     return PNG.sync.read(extractPngBufferFromDataUrl(dataUrl));
-}
-
-function toUsablePngBuffer(source: Uint8Array): Buffer {
-    const rawBuffer = Buffer.from(source);
-    if (isValidPng(rawBuffer)) {
-        return rawBuffer;
-    }
-
-    const normalizedBuffer = normalizePngLineEndings(source);
-    if (isValidPng(normalizedBuffer)) {
-        return normalizedBuffer;
-    }
-
-    return rawBuffer;
 }
 
 function normalizeMacroName(name: string): string | null {
@@ -262,7 +264,7 @@ export async function macroRoutes(fastify: FastifyInstance) {
         }
 
         const removable = [...macroRuns.values()]
-            .filter((run) => run.status === "completed" || run.status === "failed")
+            .filter((run) => run.status === "completed" || run.status === "failed" || run.status === "stopped")
             .sort((a, b) => Date.parse(a.finishedAt ?? a.createdAt) - Date.parse(b.finishedAt ?? b.createdAt));
 
         while (macroRuns.size > MAX_MACRO_RUNS && removable.length > 0) {
@@ -278,6 +280,7 @@ export async function macroRoutes(fastify: FastifyInstance) {
     fastify.addHook("onClose", async () => {
         clearInterval(macroRunCleanupTimer);
         for (const control of macroRunControls.values()) {
+            control.cancelled = true;
             resumeMacroRunControl(control);
         }
         macroRunControls.clear();
@@ -316,31 +319,41 @@ export async function macroRoutes(fastify: FastifyInstance) {
                 host,
                 port: Number.parseInt(portText, 10),
             });
-            const connection = await directDevice.connect();
-            return await AdbDaemonTransport.authenticate({
-                serial: directDevice.serial,
-                connection,
-                credentialStore,
-            });
+            const connection = await withTimeout(
+                directDevice.connect(),
+                8000,
+                `Direct TCP connect timeout to ${serial}`,
+            );
+            return await withTimeout(
+                AdbDaemonTransport.authenticate({
+                    serial: directDevice.serial,
+                    connection,
+                    credentialStore,
+                }),
+                8000,
+                `Direct TCP authentication timeout for ${serial}`,
+            );
         }
 
         throw new Error("Device not found");
     };
 
     const runShell = async (adb: Adb, command: string) => {
-        const process = await adb.subprocess.shellProtocol!.spawn(command);
-        let output = "";
-        const reader = process.stdout.getReader();
-        const decoder = new TextDecoder();
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-                output += decoder.decode(value, { stream: true });
+        return await withTimeout((async () => {
+            const process = await adb.subprocess.shellProtocol!.spawn(command);
+            let output = "";
+            const reader = process.stdout.getReader();
+            const decoder = new TextDecoder();
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) {
+                    output += decoder.decode(value, { stream: true });
+                }
             }
-        }
-        output += decoder.decode();
-        return output.trim();
+            output += decoder.decode();
+            return output.trim();
+        })(), 15_000, `Shell command timed out: ${command}`);
     };
 
     const captureScreenshotPngBuffer = async (adb: Adb) => {
@@ -384,7 +397,7 @@ export async function macroRoutes(fastify: FastifyInstance) {
                 throw new Error(`Invalid template path: ${template}`);
             }
             const payload = await fs.readFile(path.join(macroAssetDir, fileName));
-            templatePngCache.set(canonicalTemplate, payload);
+            setBoundedCache(templatePngCache, canonicalTemplate, payload, MAX_TEMPLATE_CACHE_SIZE);
             return payload;
         }
 
@@ -401,12 +414,19 @@ export async function macroRoutes(fastify: FastifyInstance) {
             lastDebug = message;
             onLog?.(message);
         };
+        const checkNotCancelled = () => {
+            if (control?.cancelled) {
+                throw new MacroStoppedError();
+            }
+        };
         const waitForResumeIfPaused = async () => {
-            while (control?.paused) {
+            checkNotCancelled();
+            while (control?.paused && !control.cancelled) {
                 await new Promise<void>((resolve) => {
                     control.resumeResolvers.add(resolve);
                 });
             }
+            checkNotCancelled();
         };
         const waitWithPause = async (durationMs: number) => {
             let remainingMs = durationMs;
@@ -416,6 +436,7 @@ export async function macroRoutes(fastify: FastifyInstance) {
                 await new Promise((resolve) => setTimeout(resolve, chunkMs));
                 remainingMs -= chunkMs;
             }
+            checkNotCancelled();
         };
 
         const evaluateCondition = async (condition: MacroScriptCondition): Promise<boolean> => {
@@ -452,7 +473,7 @@ export async function macroRoutes(fastify: FastifyInstance) {
             const confidenceText = Number(result.confidence ?? 0).toFixed(3);
             const scaleText = Number(result.scale ?? 1).toFixed(2);
             if (result.found) {
-                imageBestScaleCache.set(imageCacheKey, result.scale);
+                setBoundedCache(imageBestScaleCache, imageCacheKey, result.scale, MAX_SCALE_CACHE_SIZE);
                 lastImageMatch = { centerX: result.centerX, centerY: result.centerY };
                 logStep(`IF IMAGE ${condition.template}${condition.mode ? ` ${condition.mode.toUpperCase()}` : ""}: FOUND center=(${result.centerX}, ${result.centerY}), conf=${confidenceText}, scale=${scaleText}`);
                 return true;
@@ -781,10 +802,16 @@ export async function macroRoutes(fastify: FastifyInstance) {
                 current.finishedAt = new Date().toISOString();
                 appendMacroRunLog(current, result.message ? `Completed: ${result.message}` : "Completed");
             } catch (error) {
-                current.status = "failed";
-                current.finishedAt = new Date().toISOString();
-                appendMacroRunLog(current, error instanceof Error ? `Failed: ${error.message}` : "Failed: Run failed");
-                fastify.log.error({ error, serial, runId: id }, "Macro server run failed");
+                if (error instanceof MacroStoppedError || control.cancelled) {
+                    current.status = "stopped";
+                    current.finishedAt = new Date().toISOString();
+                    appendMacroRunLog(current, "Stopped");
+                } else {
+                    current.status = "failed";
+                    current.finishedAt = new Date().toISOString();
+                    appendMacroRunLog(current, error instanceof Error ? `Failed: ${error.message}` : "Failed: Run failed");
+                    fastify.log.error({ error, serial, runId: id }, "Macro server run failed");
+                }
             } finally {
                 resumeMacroRunControl(control);
                 macroRunControls.delete(id);
@@ -797,6 +824,11 @@ export async function macroRoutes(fastify: FastifyInstance) {
             runId: id,
             status: run.status,
         };
+    });
+
+    fastify.get("/runs", async () => {
+        pruneMacroRuns();
+        return [...macroRuns.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     });
 
     fastify.get("/run/:id", {
@@ -832,7 +864,7 @@ export async function macroRoutes(fastify: FastifyInstance) {
         if (!run) {
             return reply.status(404).send({ error: "Run not found" });
         }
-        if (run.status === "completed" || run.status === "failed") {
+        if (run.status === "completed" || run.status === "failed" || run.status === "stopped") {
             return reply.status(409).send({ error: "Run has already finished" });
         }
 
@@ -868,7 +900,7 @@ export async function macroRoutes(fastify: FastifyInstance) {
         if (!run) {
             return reply.status(404).send({ error: "Run not found" });
         }
-        if (run.status === "completed" || run.status === "failed") {
+        if (run.status === "completed" || run.status === "failed" || run.status === "stopped") {
             return reply.status(409).send({ error: "Run has already finished" });
         }
 
@@ -880,6 +912,47 @@ export async function macroRoutes(fastify: FastifyInstance) {
         resumeMacroRunControl(control);
         run.status = "running";
         appendMacroRunLog(run, stripPausedPrefix(run.message) || "Running");
+
+        return {
+            success: true,
+            runId: run.id,
+            status: run.status,
+            message: run.message,
+        };
+    });
+
+    fastify.post("/run/:id/stop", {
+        schema: {
+            params: {
+                type: "object",
+                required: ["id"],
+                properties: {
+                    id: { type: "string" },
+                },
+            },
+        },
+    }, async (request: FastifyRequest<{ Params: { id: string } }>, reply) => {
+        const run = macroRuns.get(request.params.id);
+        if (!run) {
+            return reply.status(404).send({ error: "Run not found" });
+        }
+        if (run.status === "completed" || run.status === "failed" || run.status === "stopped") {
+            return {
+                success: true,
+                runId: run.id,
+                status: run.status,
+                message: run.message,
+            };
+        }
+
+        const control = macroRunControls.get(request.params.id);
+        if (control) {
+            control.cancelled = true;
+            resumeMacroRunControl(control);
+        }
+        run.status = "stopped";
+        run.finishedAt = new Date().toISOString();
+        appendMacroRunLog(run, "Stopped by user");
 
         return {
             success: true,
@@ -1000,7 +1073,7 @@ export async function macroRoutes(fastify: FastifyInstance) {
             };
             await writeAssetMetadata(metadata);
             const publicPath = buildAssetPublicPath(fileName);
-            templatePngCache.set(publicPath, Buffer.from(encoded));
+            setBoundedCache(templatePngCache, publicPath, Buffer.from(encoded), MAX_TEMPLATE_CACHE_SIZE);
             for (const key of [...imageBestScaleCache.keys()]) {
                 if (key.includes(`::${publicPath}::`)) {
                     imageBestScaleCache.delete(key);

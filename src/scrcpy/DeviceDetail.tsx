@@ -8,8 +8,7 @@ import {
     DefaultServerPath,
     ScrcpyPointerId,
     ScrcpyVideoCodecId,
-    type ScrcpyMediaStreamPacket,
-    type ScrcpyMediaStreamDataPacket
+    type ScrcpyMediaStreamPacket
 } from "@yume-chan/scrcpy";
 import type { ScrcpyControlMessageWriter } from "@yume-chan/scrcpy";
 import { AdbScrcpyClient, AdbScrcpyOptions3_3_3 } from "@yume-chan/adb-scrcpy";
@@ -23,15 +22,15 @@ import {
     WebGLVideoFrameRenderer
 } from "@yume-chan/scrcpy-decoder-webcodecs";
 import { useEffect, useRef, useState, useCallback } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import { flushSync } from "react-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Card, CardContent, CardHeader } from '../components/ui/card';
 import { Spinner } from '../components/ui/spinner';
 import { Button } from '../components/ui/button';
-import { AlertCircle, ArrowLeft, Home, ChevronLeft, Square, Power, MonitorOff, MonitorPlay, Circle, StopCircle, Play, Save, FileText, Trash2, X, RefreshCw, Pencil, Ellipsis, PauseCircle, Crosshair, Crop } from 'lucide-react';
+import { AlertCircle, ArrowLeft, Home, ChevronLeft, Square, Power, MonitorOff, MonitorPlay, Circle, StopCircle, Play, Trash2, X, RefreshCw, Pencil, Ellipsis, PauseCircle, Crosshair, Crop, PackagePlus, Upload, CheckCircle2, Volume2, VolumeX, LayoutGrid, Folder, Server } from 'lucide-react';
 import { TouchControl } from './TouchControl';
 import { KeyboardControl } from './KeyboardControl';
-import type { DeviceResponse, DeviceInfo } from '../types/device.types';
+import { DeviceToolsPanel, type DeviceToolsMode } from './DeviceToolsPanel';
+import type { DeviceResponse } from '../types/device.types';
 import { isMobileDevice } from '../lib/device-detect';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../components/ui/dropdown-menu';
 import {
@@ -80,11 +79,7 @@ interface Macro {
     createdAt: string;
 }
 
-type StoredMacroContent =
-    | { kind: 'events'; events: MacroEvent[] }
-    | { kind: 'script'; source: string };
-
-type MacroRunStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed';
+type MacroRunStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'stopped';
 type MacroExecutionSignal =
     | { type: "goto"; label: string }
     | { type: "break" }
@@ -131,22 +126,6 @@ function getMacroStepCount(content: string): number {
 
 function parseScript(source: string): MacroScriptNode[] {
     return parseMacroScript(source).nodes;
-}
-
-function parseStoredMacroContent(content: string): StoredMacroContent {
-    try {
-        const parsed = JSON.parse(content);
-        if (Array.isArray(parsed)) {
-            return { kind: 'events', events: parsed as MacroEvent[] };
-        }
-        if (parsed && typeof parsed === "object" && (parsed as { format?: string }).format === "script") {
-            const source = String((parsed as { source?: unknown }).source ?? "");
-            return { kind: 'script', source };
-        }
-    } catch {
-        // fallback to plain script text
-    }
-    return { kind: 'script', source: content };
 }
 
 function scriptNeedsVideo(nodes: MacroScriptNode[]): boolean {
@@ -352,8 +331,13 @@ export default function DeviceDetail({
     registerSyncAdapter,
 }: DeviceDetailProps = {}) {
     const routeParams = useParams<{ serial: string }>();
+    const [searchParams, setSearchParams] = useSearchParams();
     const serial = serialOverride ?? routeParams.serial;
     const navigate = useNavigate();
+    const initialPanelParam = searchParams.get('panel');
+    const [toolsPanel, setToolsPanel] = useState<DeviceToolsMode>(
+        !embedded && (initialPanelParam === 'apps' || initialPanelParam === 'files') ? initialPanelParam : null,
+    );
     const isLikelyIpv4WithoutPort = typeof serial === "string" && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(serial);
 
     useEffect(() => {
@@ -373,7 +357,6 @@ export default function DeviceDetail({
 
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState<string>();
-    const [deviceInfo, setDeviceInfo] = useState<DeviceInfo | null>(null);
     const [screenSize, setScreenSize] = useState<{ width: number; height: number }>(); // 物理尺寸（固定，竖屏尺寸）
     const [videoSize, setVideoSize] = useState<{ width: number; height: number }>(); // 视频尺寸（随旋转变化）
     const [isLandscape, setIsLandscape] = useState(false); // 是否为横屏
@@ -411,6 +394,182 @@ export default function DeviceDetail({
     const [editMacroName, setEditMacroName] = useState('');
     const [editMacroScript, setEditMacroScript] = useState('');
     const [isFrameFrozen, setIsFrameFrozen] = useState(false);
+    const [apkDragActive, setApkDragActive] = useState(false);
+    const [apkInstallState, setApkInstallState] = useState<{
+        phase: 'idle' | 'uploading' | 'installing' | 'success' | 'error';
+        filename: string;
+        progress: number;
+        loadedBytes: number;
+        totalBytes: number;
+        message: string;
+    }>({
+        phase: 'idle',
+        filename: '',
+        progress: 0,
+        loadedBytes: 0,
+        totalBytes: 0,
+        message: '',
+    });
+    const apkInputRef = useRef<HTMLInputElement | null>(null);
+    const apkDragDepthRef = useRef(0);
+    const apkClearTimerRef = useRef<number | null>(null);
+    const apkXhrRef = useRef<XMLHttpRequest | null>(null);
+    const macroPollTimerRef = useRef<number | null>(null);
+    const connectGenerationRef = useRef(0);
+    const videoDecoderRef = useRef<WebCodecsVideoDecoder | null>(null);
+
+    const cancelApkUpload = useCallback(() => {
+        if (apkXhrRef.current) {
+            apkXhrRef.current.abort();
+            apkXhrRef.current = null;
+        }
+        setApkInstallState((prev) => ({
+            ...prev,
+            phase: 'idle',
+            message: '',
+        }));
+    }, []);
+
+    useEffect(() => {
+        return () => {
+            if (apkClearTimerRef.current) {
+                window.clearTimeout(apkClearTimerRef.current);
+                apkClearTimerRef.current = null;
+            }
+            if (apkXhrRef.current) {
+                apkXhrRef.current.abort();
+                apkXhrRef.current = null;
+            }
+            if (macroPollTimerRef.current) {
+                window.clearInterval(macroPollTimerRef.current);
+                macroPollTimerRef.current = null;
+            }
+        };
+    }, []);
+
+    const formatBytes = (bytes: number) => {
+        if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+        if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+        if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+        return `${bytes} B`;
+    };
+
+    const uploadAndInstallApk = useCallback((file: File) => {
+        if (!serial) return;
+        const lower = file.name.toLowerCase();
+        if (!['.apk', '.xapk', '.apks', '.apkm', '.zip'].some((ext) => lower.endsWith(ext))) {
+            setApkInstallState({
+                phase: 'error',
+                filename: file.name,
+                progress: 0,
+                loadedBytes: 0,
+                totalBytes: file.size,
+                message: 'Chỉ hỗ trợ file .apk, .xapk, .apks, .apkm hoặc .zip',
+            });
+            return;
+        }
+        if (apkClearTimerRef.current) {
+            window.clearTimeout(apkClearTimerRef.current);
+            apkClearTimerRef.current = null;
+        }
+        if (apkXhrRef.current) {
+            apkXhrRef.current.abort();
+            apkXhrRef.current = null;
+        }
+        setApkInstallState({
+            phase: 'uploading',
+            filename: file.name,
+            progress: 0,
+            loadedBytes: 0,
+            totalBytes: file.size,
+            message: '',
+        });
+
+        const xhr = new XMLHttpRequest();
+        apkXhrRef.current = xhr;
+        const endpoint = `/api/adb/device/${encodeURIComponent(serial)}/install-apk?filename=${encodeURIComponent(file.name)}`;
+        xhr.open('POST', endpoint, true);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+        xhr.upload.onprogress = (ev) => {
+            if (!ev.lengthComputable) return;
+            const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+            setApkInstallState((prev) => ({
+                ...prev,
+                phase: pct >= 100 ? 'installing' : 'uploading',
+                progress: pct,
+                loadedBytes: ev.loaded,
+                totalBytes: ev.total,
+            }));
+        };
+
+        xhr.upload.onload = () => {
+            setApkInstallState((prev) => ({
+                ...prev,
+                phase: 'installing',
+                progress: 100,
+            }));
+        };
+
+        xhr.onload = () => {
+            if (apkXhrRef.current === xhr) {
+                apkXhrRef.current = null;
+            }
+            try {
+                const data = JSON.parse(xhr.responseText || '{}');
+                if (xhr.status >= 200 && xhr.status < 300 && data.success) {
+                    const obbNote = Array.isArray(data.pushedObb) && data.pushedObb.length > 0
+                        ? ` + OBB (${data.pushedObb.length})`
+                        : '';
+                    setApkInstallState({
+                        phase: 'success',
+                        filename: file.name,
+                        progress: 100,
+                        loadedBytes: file.size,
+                        totalBytes: file.size,
+                        message: `Cài đặt thành công ${file.name}${obbNote}!`,
+                    });
+                    apkClearTimerRef.current = window.setTimeout(() => {
+                        setApkInstallState((prev) => prev.phase === 'success' ? { ...prev, phase: 'idle' } : prev);
+                    }, 6000);
+                } else {
+                    setApkInstallState({
+                        phase: 'error',
+                        filename: file.name,
+                        progress: 0,
+                        loadedBytes: 0,
+                        totalBytes: file.size,
+                        message: data.error || `Lỗi cài đặt (HTTP ${xhr.status})`,
+                    });
+                }
+            } catch {
+                setApkInstallState({
+                    phase: 'error',
+                    filename: file.name,
+                    progress: 0,
+                    loadedBytes: 0,
+                    totalBytes: file.size,
+                    message: `Lỗi cài đặt (HTTP ${xhr.status})`,
+                });
+            }
+        };
+
+        xhr.onerror = () => {
+            if (apkXhrRef.current === xhr) {
+                apkXhrRef.current = null;
+            }
+            setApkInstallState({
+                phase: 'error',
+                filename: file.name,
+                progress: 0,
+                loadedBytes: 0,
+                totalBytes: file.size,
+                message: 'Mất kết nối trong quá trình tải file lên server',
+            });
+        };
+
+        xhr.send(file);
+    }, [serial]);
     const [frozenFrameDataUrl, setFrozenFrameDataUrl] = useState<string | null>(null);
     const [frozenFrameSize, setFrozenFrameSize] = useState<{ width: number; height: number } | null>(null);
     const [inspectorMode, setInspectorMode] = useState<'pixel' | 'crop'>('pixel');
@@ -429,8 +588,8 @@ export default function DeviceDetail({
     const framesCountRef = useRef(0);
 
     useEffect(() => {
-        uiOverlayOpenRef.current = showMacroList || showEditDialog || showImageSaveDialog || showSaveDialog;
-    }, [showMacroList, showEditDialog, showImageSaveDialog, showSaveDialog]);
+        uiOverlayOpenRef.current = showMacroList || showEditDialog || showImageSaveDialog || showSaveDialog || toolsPanel !== null;
+    }, [showMacroList, showEditDialog, showImageSaveDialog, showSaveDialog, toolsPanel]);
 
     // Initial stats timer + stall detection
     useEffect(() => {
@@ -616,7 +775,13 @@ export default function DeviceDetail({
         // Auto-detect network quality
         const checkNetworkQuality = async () => {
             const browserHostname = window.location.hostname.trim().toLowerCase();
-            const isLocalHostname = browserHostname === 'localhost' || browserHostname.startsWith('192.168.50.');
+            const isLocalHostname =
+                browserHostname === 'localhost' ||
+                browserHostname === '127.0.0.1' ||
+                browserHostname.startsWith('192.168.') ||
+                browserHostname.startsWith('10.') ||
+                /^172\.(1[6-9]|2\d|3[0-1])\./.test(browserHostname) ||
+                /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(browserHostname);
 
             if (isLocalHostname) {
                 setQuality('ultra');
@@ -1731,12 +1896,16 @@ export default function DeviceDetail({
             const startedAt = Date.now();
             let pausedAt = 0;
             let totalPausedMs = 0;
+            if (macroPollTimerRef.current) {
+                window.clearInterval(macroPollTimerRef.current);
+            }
             const timer = window.setInterval(async () => {
                 try {
                     const res = await fetch(`/api/macros/run/${startData.runId}`);
                     const data = await res.json().catch(() => null) as { status?: MacroRunStatus; message?: string; error?: string } | null;
                     if (!res.ok || !data) {
                         window.clearInterval(timer);
+                        macroPollTimerRef.current = null;
                         reject(new Error(data?.error || `Failed to poll macro run (${res.status})`));
                         return;
                     }
@@ -1755,23 +1924,63 @@ export default function DeviceDetail({
                         setActiveMacroRunMessage(data.message || (data.status === 'paused' ? 'Paused' : 'Running'));
                         if (data.status !== 'paused' && Date.now() - startedAt - totalPausedMs > 180000) {
                             window.clearInterval(timer);
+                            macroPollTimerRef.current = null;
+                            void fetch(`/api/macros/run/${startData.runId}/stop`, { method: 'POST' }).catch(() => undefined);
                             reject(new Error('Macro run timed out'));
                         }
                         return;
                     }
 
                     window.clearInterval(timer);
-                    if (data.status === 'completed') {
+                    macroPollTimerRef.current = null;
+                    if (data.status === 'completed' || data.status === 'stopped') {
                         resolve();
                         return;
                     }
                     reject(new Error(data.message || 'Macro run failed'));
                 } catch (error) {
                     window.clearInterval(timer);
+                    macroPollTimerRef.current = null;
                     reject(error instanceof Error ? error : new Error('Macro run failed'));
                 }
             }, 1000);
+            macroPollTimerRef.current = timer;
         });
+    };
+
+    const stopMacroRun = async () => {
+        if (!activeMacroRunId) {
+            return;
+        }
+        try {
+            const response = await fetch(`/api/macros/run/${activeMacroRunId}/stop`, {
+                method: 'POST',
+            });
+            if (!response.ok) {
+                const data = await response.json().catch(() => null) as { error?: string } | null;
+                throw new Error(data?.error || `Failed to stop macro (${response.status})`);
+            }
+            setActiveMacroRunStatus('stopped');
+            setActiveMacroRunMessage('Stopped');
+        } catch (error) {
+            alert(error instanceof Error ? error.message : 'Failed to stop macro');
+        }
+    };
+
+    const toggleAudioMute = () => {
+        const audioManager = audioManagerRef.current;
+        if (!audioManager || !audioAvailable) {
+            return;
+        }
+        if (isMutedRef.current) {
+            isMutedRef.current = false;
+            setIsMuted(false);
+            audioManager.start();
+        } else {
+            isMutedRef.current = true;
+            setIsMuted(true);
+            audioManager.stop();
+        }
     };
 
     const toggleMacroRunPause = async () => {
@@ -1904,11 +2113,22 @@ export default function DeviceDetail({
 
     // --- Disconnect device (cleanup all connections) ---
     const disconnectDevice = useCallback(() => {
+        connectGenerationRef.current += 1;
         restoreOriginalController();
 
         // Cleanup Audio
         audioManagerRef.current?.cleanup();
         audioManagerRef.current = null;
+
+        // Close WebCodecs video decoder to prevent GPU/RAM leaks
+        if (videoDecoderRef.current) {
+            try {
+                videoDecoderRef.current.dispose();
+            } catch {
+                // ignore
+            }
+            videoDecoderRef.current = null;
+        }
 
         // Cleanup Scrcpy
         if (cleanupRef.current) {
@@ -1941,8 +2161,10 @@ export default function DeviceDetail({
             return;
         }
 
-        // Cleanup previous connection first
+        // Cleanup previous connection first and record connection generation
         disconnectDevice();
+        const generation = ++connectGenerationRef.current;
+        const isStale = () => generation !== connectGenerationRef.current;
 
         setError(undefined);
         setIsLoading(true);
@@ -1951,10 +2173,13 @@ export default function DeviceDetail({
 
         try {
             let deviceLookup = await fetchDeviceResponse(serial);
+            if (isStale()) return;
             if ('response' in deviceLookup && !deviceLookup.response.ok && isWirelessSerial) {
                 try {
                     await ensureWirelessAdbConnection(serial);
+                    if (isStale()) return;
                     deviceLookup = await fetchDeviceResponse(serial);
+                    if (isStale()) return;
                 } catch (wirelessReconnectError) {
                     console.warn('Wireless reconnect attempt failed:', wirelessReconnectError);
                 }
@@ -1971,7 +2196,6 @@ export default function DeviceDetail({
             }
 
             const data = (deviceLookup as { response: Response; payload: DeviceResponse }).payload;
-            setDeviceInfo(data.info);
             if (data.info.screen_width && data.info.screen_height) {
                 const physicalWidth = Math.min(data.info.screen_width, data.info.screen_height);
                 const physicalHeight = Math.max(data.info.screen_width, data.info.screen_height);
@@ -2011,6 +2235,13 @@ export default function DeviceDetail({
                 }),
             );
 
+            if (isStale()) {
+                void scrcpy.close().catch(() => undefined);
+                void adb.close().catch(() => undefined);
+                transport.close();
+                return;
+            }
+
             // Save references
             scrcpyClientRef.current = scrcpy;
             if (scrcpy.controller) {
@@ -2023,11 +2254,13 @@ export default function DeviceDetail({
                         console.warn("Failed to set default screen off mode:", screenPowerError);
                     }
                 }
+                if (isStale()) return;
                 await refreshDevicePowerState({
                     retries: 4,
                     delayMs: 150,
                     silent: true,
                 });
+                if (isStale()) return;
             }
 
             // Initialize Audio Stream
@@ -2041,6 +2274,7 @@ export default function DeviceDetail({
                     }
 
                     const metadata = await audioStreamPromise;
+                    if (isStale()) return;
                     if (metadata.type === 'disabled' || metadata.type === 'errored') {
                         console.warn(`Audio unavailable:`, metadata.type);
                         setAudioAvailable(false);
@@ -2057,6 +2291,7 @@ export default function DeviceDetail({
                     setAudioAvailable(true);
                     setAudioError(false);
                 } catch (error: unknown) {
+                    if (isStale()) return;
                     const err = error as Error;
                     console.warn(`Audio initialization failed (video unaffected):`, err.message || error);
                     setAudioAvailable(false);
@@ -2069,6 +2304,9 @@ export default function DeviceDetail({
 
             const stream = scrcpy.videoStream!;
             stream.then(async ({ stream: originalStream }) => {
+                if (isStale()) {
+                    return;
+                }
                 // Create a TransformStream to count bytes for Mbps calculation
                 const statsStream = new TransformStream<ScrcpyMediaStreamPacket, ScrcpyMediaStreamPacket>({
                     transform(chunk, controller) {
@@ -2107,6 +2345,7 @@ export default function DeviceDetail({
                     codec: ScrcpyVideoCodecId.H264,
                     renderer: rendererWrapper,
                 });
+                videoDecoderRef.current = decoder;
                 setIsVideoLoaded(true);
                 setError(undefined);
                 setConnectionStatus('connected');
@@ -2118,6 +2357,7 @@ export default function DeviceDetail({
 
                 // Update size and orientation on change
                 decoder.sizeChanged(({ width, height }) => {
+                    if (isStale()) return;
                     setVideoSize({ width, height });
                     const landscape = width > height;
                     setIsLandscape(landscape);
@@ -2128,6 +2368,7 @@ export default function DeviceDetail({
                     .pipeThrough(statsStream as any)
                     .pipeTo(decoder.writable as any)
                     .catch((error: any) => {
+                        if (isStale()) return;
                         if (error.name !== 'AbortError' &&
                             !error.message.includes('locked') &&
                             !error.message.includes('closed')) {
@@ -2146,7 +2387,7 @@ export default function DeviceDetail({
                 void scrcpy.clipboard.pipeTo(
                     new WritableStream<string>({
                         write(chunk) {
-                            globalThis.navigator.clipboard.writeText(chunk);
+                            void globalThis.navigator.clipboard.writeText(chunk).catch(() => undefined);
                         },
                     }),
                 ).catch(err => console.error(`Clipboard error:`, err));
@@ -2161,6 +2402,7 @@ export default function DeviceDetail({
 
             // Listen for transport disconnect → trigger reconnect
             transport.disconnected.then(() => {
+                if (isStale()) return;
                 console.warn('Transport disconnected');
                 if (macroEditorBusyRef.current) {
                     deferredReconnectRef.current = true;
@@ -2174,12 +2416,13 @@ export default function DeviceDetail({
 
             cleanupRef.current = () => {
                 isManualDisconnectRef.current = true;
-                scrcpy.close();
-                adb.close();
+                void scrcpy.close().catch(() => undefined);
+                void adb.close().catch(() => undefined);
                 transport.close();
             };
 
         } catch (e) {
+            if (isStale()) return;
             console.error(`Initialization failed:`, e);
             if (isManualDisconnectRef.current || qualitySwitchPendingRef.current) {
                 return;
@@ -2238,7 +2481,7 @@ export default function DeviceDetail({
             if (!document.hidden && controllerRef.current) {
                 void refreshDevicePowerState({ silent: true });
             }
-        }, 3000);
+        }, 15000);
 
         return () => clearInterval(timer);
     }, [connectionStatus, refreshDevicePowerState, serial]);
@@ -2335,18 +2578,68 @@ export default function DeviceDetail({
 
     return (
         <div className={embedded ? "h-full w-full overflow-hidden" : "h-[100dvh] w-full overflow-hidden flex items-center justify-center p-1 md:p-4"}>
-            <Card className="w-full h-full gap-2 flex flex-col overflow-hidden">
+            <Card
+                className="w-full h-full gap-2 flex flex-col overflow-hidden relative"
+                onDragEnter={(e) => {
+                    if (!e.dataTransfer?.types?.includes('Files')) return;
+                    e.preventDefault();
+                    apkDragDepthRef.current += 1;
+                    setApkDragActive(true);
+                }}
+                onDragOver={(e) => {
+                    if (!e.dataTransfer?.types?.includes('Files')) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'copy';
+                }}
+                onDragLeave={(e) => {
+                    if (!e.dataTransfer?.types?.includes('Files')) return;
+                    e.preventDefault();
+                    apkDragDepthRef.current = Math.max(0, apkDragDepthRef.current - 1);
+                    if (apkDragDepthRef.current === 0) setApkDragActive(false);
+                }}
+                onDrop={(e) => {
+                    if (!e.dataTransfer?.files?.length) return;
+                    e.preventDefault();
+                    apkDragDepthRef.current = 0;
+                    setApkDragActive(false);
+                    const dropped = e.dataTransfer.files[0];
+                    if (dropped) uploadAndInstallApk(dropped);
+                }}
+            >
+                <input
+                    ref={apkInputRef}
+                    type="file"
+                    accept=".apk,.xapk,.apks,.apkm,.zip"
+                    className="hidden"
+                    onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) uploadAndInstallApk(file);
+                    }}
+                />
                 <CardHeader className="space-y-0 py-2">
                     <div className="flex w-full items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                         {!embedded && (
-                            <Button
-                                variant="ghost"
-                                size="icon"
-                                onClick={() => navigate('/')}
-                                className="h-8 w-8 shrink-0 md:h-9 md:w-9"
-                            >
-                                <ArrowLeft className="h-4 w-4" />
-                            </Button>
+                            <>
+                                <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    onClick={() => navigate('/')}
+                                    title="Danh sách thiết bị"
+                                    className="h-8 w-8 shrink-0 md:h-9 md:w-9"
+                                >
+                                    <ArrowLeft className="h-4 w-4" />
+                                </Button>
+                                <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    onClick={() => navigate('/redroid')}
+                                    title="Quản lý Redroid Instances (/redroid)"
+                                    className="h-8 w-8 shrink-0 md:h-9 md:w-9 text-emerald-600 hover:text-emerald-700"
+                                >
+                                    <Server className="h-4 w-4" />
+                                </Button>
+                            </>
                         )}
                         <div className="flex items-center gap-1 shrink-0">
                             {isLoading && <Spinner className="h-2.5 w-2.5 text-muted-foreground" />}
@@ -2386,6 +2679,52 @@ export default function DeviceDetail({
                         <Button
                             variant="ghost"
                             size="icon"
+                            onClick={toggleAudioMute}
+                            title={!audioAvailable ? (audioError ? "Audio Error" : "Audio Unavailable") : (isMuted ? "Unmute Audio" : "Mute Audio")}
+                            disabled={!isVideoLoaded || !audioAvailable}
+                            className="h-8 w-8 shrink-0 md:h-9 md:w-9"
+                        >
+                            {isMuted || !audioAvailable
+                                ? <VolumeX className={`h-4 w-4 ${audioError ? 'text-destructive' : 'text-muted-foreground'}`} />
+                                : <Volume2 className="h-4 w-4 text-emerald-600" />}
+                        </Button>
+
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => apkInputRef.current?.click()}
+                            title="Cài đặt APK / XAPK (hoặc kéo thả file vào màn hình)"
+                            disabled={apkInstallState.phase === 'uploading' || apkInstallState.phase === 'installing'}
+                            className="h-8 w-8 shrink-0 md:h-9 md:w-9"
+                        >
+                            {apkInstallState.phase === 'uploading' || apkInstallState.phase === 'installing'
+                                ? <Spinner className="h-4 w-4" />
+                                : <PackagePlus className="h-4 w-4 text-emerald-600" />}
+                        </Button>
+
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => setToolsPanel('apps')}
+                            title="App Manager (Quản lý ứng dụng)"
+                            className="h-8 w-8 shrink-0 md:h-9 md:w-9"
+                        >
+                            <LayoutGrid className={`h-4 w-4 ${toolsPanel === 'apps' ? 'text-primary' : ''}`} />
+                        </Button>
+
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => setToolsPanel('files')}
+                            title="File Manager (Quản lý tệp /sdcard)"
+                            className="h-8 w-8 shrink-0 md:h-9 md:w-9"
+                        >
+                            <Folder className={`h-4 w-4 ${toolsPanel === 'files' ? 'text-primary' : ''}`} />
+                        </Button>
+
+                        <Button
+                            variant="ghost"
+                            size="icon"
                             onClick={() => (isFrameFrozen ? unfreezeFrame() : freezeCurrentFrame())}
                             title={isFrameFrozen ? "Unfreeze Frame" : "Freeze Frame"}
                             disabled={!isVideoLoaded}
@@ -2420,17 +2759,28 @@ export default function DeviceDetail({
                             <Play className="h-4 w-4" />
                         </Button>
                         {activeMacroRunId && (
-                            <Button
-                                variant="ghost"
-                                size="icon"
-                                onClick={() => void toggleMacroRunPause()}
-                                title={activeMacroRunStatus === 'paused' ? 'Resume Macro' : 'Pause Macro'}
-                                className="hidden h-8 w-8 shrink-0 md:inline-flex md:h-9 md:w-9"
-                            >
-                                {activeMacroRunStatus === 'paused'
-                                    ? <Play className="h-4 w-4 text-emerald-600" />
-                                    : <PauseCircle className="h-4 w-4 text-amber-600" />}
-                            </Button>
+                            <>
+                                <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    onClick={() => void toggleMacroRunPause()}
+                                    title={activeMacroRunStatus === 'paused' ? 'Resume Macro' : 'Pause Macro'}
+                                    className="hidden h-8 w-8 shrink-0 md:inline-flex md:h-9 md:w-9"
+                                >
+                                    {activeMacroRunStatus === 'paused'
+                                        ? <Play className="h-4 w-4 text-emerald-600" />
+                                        : <PauseCircle className="h-4 w-4 text-amber-600" />}
+                                </Button>
+                                <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    onClick={() => void stopMacroRun()}
+                                    title="Stop Macro"
+                                    className="hidden h-8 w-8 shrink-0 md:inline-flex md:h-9 md:w-9 text-destructive hover:text-destructive"
+                                >
+                                    <StopCircle className="h-4 w-4" />
+                                </Button>
+                            </>
                         )}
                         <Button
                             variant="ghost"
@@ -2462,18 +2812,39 @@ export default function DeviceDetail({
                                     <Play className="h-4 w-4" /> Play Macro
                                 </DropdownMenuItem>
                                 {activeMacroRunId && (
-                                    <DropdownMenuItem onClick={() => void toggleMacroRunPause()}>
-                                        {activeMacroRunStatus === 'paused'
-                                            ? <Play className="h-4 w-4 text-emerald-600" />
-                                            : <PauseCircle className="h-4 w-4 text-amber-600" />}
-                                        {activeMacroRunStatus === 'paused' ? 'Resume Macro' : 'Pause Macro'}
-                                    </DropdownMenuItem>
+                                    <>
+                                        <DropdownMenuItem onClick={() => void toggleMacroRunPause()}>
+                                            {activeMacroRunStatus === 'paused'
+                                                ? <Play className="h-4 w-4 text-emerald-600" />
+                                                : <PauseCircle className="h-4 w-4 text-amber-600" />}
+                                            {activeMacroRunStatus === 'paused' ? 'Resume Macro' : 'Pause Macro'}
+                                        </DropdownMenuItem>
+                                        <DropdownMenuItem onClick={() => void stopMacroRun()} className="text-destructive">
+                                            <StopCircle className="h-4 w-4" /> Stop Macro
+                                        </DropdownMenuItem>
+                                    </>
                                 )}
+                                <DropdownMenuItem onClick={toggleAudioMute} disabled={!isVideoLoaded || !audioAvailable}>
+                                    {isMuted || !audioAvailable ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4 text-emerald-600" />}
+                                    {!audioAvailable ? 'Audio Unavailable' : (isMuted ? 'Unmute Audio' : 'Mute Audio')}
+                                </DropdownMenuItem>
                                 <DropdownMenuItem onClick={toggleScreenPower} disabled={!isVideoLoaded} className={screenStateAccentClass}>
                                     {isScreenOff ? <MonitorPlay className="h-4 w-4" /> : <MonitorOff className="h-4 w-4" />} {screenStateMenuLabel}
                                 </DropdownMenuItem>
                                 <DropdownMenuItem onClick={() => handleKeyPress(AndroidKeyCode.Power)} disabled={!isVideoLoaded} className={powerStateAccentClass}>
                                     <Power className="h-4 w-4" /> {powerStateMenuLabel}
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                    onClick={() => apkInputRef.current?.click()}
+                                    disabled={apkInstallState.phase === 'uploading' || apkInstallState.phase === 'installing'}
+                                >
+                                    <PackagePlus className="h-4 w-4 text-emerald-600" /> Cài APK / XAPK
+                                </DropdownMenuItem>
+                                <DropdownMenuItem onClick={() => setToolsPanel('apps')}>
+                                    <LayoutGrid className="h-4 w-4" /> App Manager
+                                </DropdownMenuItem>
+                                <DropdownMenuItem onClick={() => setToolsPanel('files')}>
+                                    <Folder className="h-4 w-4" /> File Manager
                                 </DropdownMenuItem>
                                 <DropdownMenuItem onClick={() => (isFrameFrozen ? unfreezeFrame() : freezeCurrentFrame())} disabled={!isVideoLoaded}>
                                     <PauseCircle className="h-4 w-4" /> {isFrameFrozen ? "Unfreeze" : "Freeze Frame"}
@@ -2483,6 +2854,71 @@ export default function DeviceDetail({
                     </div>
                 </CardHeader>
                 <CardContent className="px-0 md:px-6 relative flex-1 min-h-0 overflow-hidden">
+                    {apkDragActive && (
+                        <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-background/85 backdrop-blur-sm border-2 border-dashed border-emerald-500 rounded-md pointer-events-none">
+                            <Upload className="h-12 w-12 text-emerald-500 animate-bounce" />
+                            <p className="text-base font-semibold text-foreground">Thả file .APK / .XAPK vào đây để cài đặt</p>
+                            <p className="text-xs text-muted-foreground">Hỗ trợ APK thường, Split APKS/XAPK và dữ liệu OBB dung lượng lớn</p>
+                        </div>
+                    )}
+                    {apkInstallState.phase !== 'idle' && (
+                        <div className="absolute top-2 left-1/2 -translate-x-1/2 z-40 w-[min(92%,420px)] rounded-lg border bg-background/95 shadow-lg backdrop-blur px-3 py-2.5 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                    {(apkInstallState.phase === 'uploading' || apkInstallState.phase === 'installing') && (
+                                        <Spinner className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                                    )}
+                                    {apkInstallState.phase === 'success' && (
+                                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                                    )}
+                                    {apkInstallState.phase === 'error' && (
+                                        <AlertCircle className="h-4 w-4 shrink-0 text-destructive" />
+                                    )}
+                                    <span className="font-medium truncate">
+                                        {apkInstallState.phase === 'uploading' && `Đang tải lên ${apkInstallState.filename} (${apkInstallState.progress}%)`}
+                                        {apkInstallState.phase === 'installing' && `Đang cài đặt ${apkInstallState.filename} lên thiết bị...`}
+                                        {apkInstallState.phase === 'success' && apkInstallState.message}
+                                        {apkInstallState.phase === 'error' && `Lỗi cài ${apkInstallState.filename}`}
+                                    </span>
+                                </div>
+                                {apkInstallState.phase === 'uploading' && (
+                                    <button
+                                        type="button"
+                                        onClick={cancelApkUpload}
+                                        title="Hủy tải lên"
+                                        className="text-muted-foreground hover:text-destructive shrink-0"
+                                    >
+                                        <X className="h-3.5 w-3.5" />
+                                    </button>
+                                )}
+                                {(apkInstallState.phase === 'success' || apkInstallState.phase === 'error') && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setApkInstallState((prev) => ({ ...prev, phase: 'idle' }))}
+                                        className="text-muted-foreground hover:text-foreground shrink-0"
+                                    >
+                                        <X className="h-3.5 w-3.5" />
+                                    </button>
+                                )}
+                            </div>
+                            {apkInstallState.phase === 'uploading' && (
+                                <div className="mt-1.5 space-y-1">
+                                    <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
+                                        <div
+                                            className="h-full bg-emerald-500 transition-all duration-150"
+                                            style={{ width: `${apkInstallState.progress}%` }}
+                                        />
+                                    </div>
+                                    <div className="text-[10px] text-muted-foreground text-right font-mono">
+                                        {formatBytes(apkInstallState.loadedBytes)} / {formatBytes(apkInstallState.totalBytes)}
+                                    </div>
+                                </div>
+                            )}
+                            {apkInstallState.phase === 'error' && apkInstallState.message && (
+                                <p className="mt-1 text-[11px] text-destructive break-words">{apkInstallState.message}</p>
+                            )}
+                        </div>
+                    )}
                     {error ? (
                         <div className="rounded-lg border border-destructive/50 bg-destructive/10 p-8 flex flex-col items-center gap-4">
                             <AlertCircle className="h-8 w-8 text-destructive" />
@@ -2505,8 +2941,8 @@ export default function DeviceDetail({
                                     style={{ touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none' }}
                                     onContextMenu={(e) => e.preventDefault()}
                                 >
-                                    {/* Keyboard Control - disabled when dialogs are open */}
-                                    <KeyboardControl client={scrcpyClientRef.current} enabled={isVideoLoaded && !showSaveDialog && !showMacroList && !isFrameFrozen} />
+                                    {/* Keyboard Control - disabled when any dialog or frozen frame is open */}
+                                    <KeyboardControl client={scrcpyClientRef.current} enabled={isVideoLoaded && !showSaveDialog && !showMacroList && !showEditDialog && !showImageSaveDialog && !isFrameFrozen && toolsPanel === null} />
 
                                     <TouchControl
                                         client={isFrameFrozen ? null : scrcpyClientRef.current}
@@ -2876,6 +3312,25 @@ export default function DeviceDetail({
                         </div>
                     </div>
                 </div>
+            )}
+
+            {/* App Manager & File Manager Side Drawer */}
+            {serial && (
+                <DeviceToolsPanel
+                    serial={serial}
+                    mode={toolsPanel}
+                    onModeChange={(nextMode) => setToolsPanel(nextMode)}
+                    onClose={() => {
+                        setToolsPanel(null);
+                        if (searchParams.has('panel')) {
+                            setSearchParams({}, { replace: true });
+                        }
+                    }}
+                    onRequestInstallApk={() => {
+                        setToolsPanel(null);
+                        apkInputRef.current?.click();
+                    }}
+                />
             )}
         </div>
     );

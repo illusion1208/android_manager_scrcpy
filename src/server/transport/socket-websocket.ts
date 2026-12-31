@@ -9,43 +9,75 @@ export class WS {
         client.binaryType = "arraybuffer";
 
         const writer = socket.writable.getWriter();
+        let closed = false;
+        let writeQueue: Promise<void> = Promise.resolve();
 
-        // Read from ADB socket and write to WebSocket.
+        const toUint8Array = (data: WebSocket.RawData): Uint8Array => {
+            if (data instanceof ArrayBuffer) {
+                return new Uint8Array(data);
+            }
+            if (ArrayBuffer.isView(data)) {
+                return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+            }
+            if (Array.isArray(data)) {
+                return Buffer.concat(data);
+            }
+            return new Uint8Array(Buffer.from(String(data)));
+        };
+
+        // Read from ADB socket and write to WebSocket with backpressure.
         void socket.readable.pipeTo(
             new WritableStream({
                 async write(chunk) {
-                    while (client.readyState === WebSocket.OPEN && client.bufferedAmount >= 1 * 1024 * 1024) {
+                    while (!closed && client.readyState === WebSocket.OPEN && client.bufferedAmount >= 1 * 1024 * 1024) {
                         await delay(10);
                     }
-                    if (client.readyState !== WebSocket.OPEN) {
+                    if (closed || client.readyState !== WebSocket.OPEN) {
                         return;
                     }
                     client.send(chunk);
                 },
             }),
         ).catch((error) => {
+            if (closed) {
+                return;
+            }
             req.log.warn({ error }, "ADB -> WebSocket pipe failed");
             if (client.readyState === WebSocket.OPEN) {
                 client.close(1011, "Stream error");
             }
         });
 
-        // Read from WebSocket and write to ADB socket.
-        client.on("message", async (message) => {
-            if (client.readyState !== WebSocket.OPEN) {
+        // Serialize WebSocket -> ADB writes to prevent concurrent writer race conditions.
+        client.on("message", (message) => {
+            if (closed || client.readyState !== WebSocket.OPEN) {
                 return;
             }
-            try {
+            const payload = toUint8Array(message);
+            if (client.readyState === WebSocket.OPEN) {
                 client.pause();
-                await writer.write(new Uint8Array(message as ArrayBuffer));
-            } catch (error) {
-                req.log.warn({ error }, "WebSocket -> ADB write failed");
-                if (client.readyState === WebSocket.OPEN) {
-                    client.close(1011, "Upstream write failed");
-                }
-            } finally {
-                client.resume();
             }
+            writeQueue = writeQueue
+                .then(async () => {
+                    if (closed || client.readyState !== WebSocket.OPEN) {
+                        return;
+                    }
+                    await writer.write(payload);
+                })
+                .catch((error) => {
+                    if (closed) {
+                        return;
+                    }
+                    req.log.warn({ error }, "WebSocket -> ADB write failed");
+                    if (client.readyState === WebSocket.OPEN) {
+                        client.close(1011, "Upstream write failed");
+                    }
+                })
+                .finally(() => {
+                    if (!closed && client.readyState === WebSocket.OPEN) {
+                        client.resume();
+                    }
+                });
         });
 
         client.on("error", (error) => {
@@ -55,23 +87,46 @@ export class WS {
         // Propagate ADB socket closure to WebSocket.
         void socket.closed
             .then(() => {
+                if (closed) {
+                    return;
+                }
                 req.log.info("ADB socket closed, closing WebSocket");
                 if (client.readyState === WebSocket.OPEN) {
                     client.close();
                 }
             })
             .catch((error) => {
+                if (closed) {
+                    return;
+                }
                 req.log.warn({ error }, "ADB socket closed with error");
                 if (client.readyState === WebSocket.OPEN) {
                     client.close(1011, "ADB socket error");
                 }
             });
 
-        // Propagate WebSocket closure to ADB socket.
+        // Propagate WebSocket closure to ADB socket safely without releasing lock mid-write.
         client.on("close", () => {
+            if (closed) {
+                return;
+            }
+            closed = true;
             req.log.info("WebSocket closed, closing ADB socket");
-            writer.releaseLock();
-            void socket.close();
+            void writeQueue
+                .catch(() => undefined)
+                .finally(async () => {
+                    try {
+                        await writer.abort();
+                    } catch {
+                        // Ignore abort errors on already-closed writer
+                    }
+                    try {
+                        writer.releaseLock();
+                    } catch {
+                        // Ignore lock release errors
+                    }
+                    await Promise.resolve(socket.close()).catch(() => undefined);
+                });
         });
     }
 }

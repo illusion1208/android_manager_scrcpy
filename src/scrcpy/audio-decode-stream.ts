@@ -1,5 +1,5 @@
-import type {ScrcpyMediaStreamPacket} from "@yume-chan/scrcpy";
-import {TransformStream} from "@yume-chan/stream-extra";
+import type { ScrcpyMediaStreamPacket } from "@yume-chan/scrcpy";
+import { TransformStream } from "@yume-chan/stream-extra";
 
 export class AacDecodeStream extends TransformStream<
     ScrcpyMediaStreamPacket,
@@ -7,6 +7,16 @@ export class AacDecodeStream extends TransformStream<
 > {
     constructor(config: AudioDecoderConfig) {
         let decoder: AudioDecoder;
+        const closeDecoder = () => {
+            if (decoder && decoder.state !== "closed") {
+                try {
+                    decoder.close();
+                } catch {
+                    // ignore
+                }
+            }
+        };
+
         super({
             start(controller) {
                 decoder = new AudioDecoder({
@@ -15,26 +25,34 @@ export class AacDecodeStream extends TransformStream<
                         controller.error(error);
                     },
                     output(output) {
-                        controller.enqueue(
-                            Array.from({length: 2}, (_, i) => {
-                                const options: AudioDataCopyToOptions = {
-                                    // AAC decodes to "f32-planar",
-                                    // converting to another format may cause audio glitches on Chrome.
-                                    format: "f32-planar",
-                                    planeIndex: i,
-                                };
-                                const buffer = new Float32Array(
-                                    output.allocationSize(options) /
-                                    Float32Array.BYTES_PER_ELEMENT
-                                );
-                                output.copyTo(buffer, options);
-                                return buffer;
-                            })
-                        );
+                        try {
+                            controller.enqueue(
+                                Array.from({ length: 2 }, (_, i) => {
+                                    const options: AudioDataCopyToOptions = {
+                                        // AAC decodes to "f32-planar",
+                                        // converting to another format may cause audio glitches on Chrome.
+                                        format: "f32-planar",
+                                        planeIndex: i,
+                                    };
+                                    const buffer = new Float32Array(
+                                        output.allocationSize(options) /
+                                        Float32Array.BYTES_PER_ELEMENT
+                                    );
+                                    output.copyTo(buffer, options);
+                                    return buffer;
+                                })
+                            );
+                        } finally {
+                            // Always close AudioData to prevent native WebCodecs memory leaks
+                            output.close();
+                        }
                     },
                 });
             },
             transform(chunk) {
+                if (decoder.state === "closed") {
+                    return;
+                }
                 switch (chunk.type) {
                     case "configuration":
                         // https://www.w3.org/TR/webcodecs-aac-codec-registration/#audiodecoderconfig-description
@@ -45,17 +63,26 @@ export class AacDecodeStream extends TransformStream<
                         });
                         break;
                     case "data":
-                        decoder.decode(
-                            new EncodedAudioChunk({
-                                data: chunk.data,
-                                type: "key",
-                                timestamp: 0,
-                            })
-                        );
+                        if (decoder.state === "configured" && chunk.data.length > 0) {
+                            decoder.decode(
+                                new EncodedAudioChunk({
+                                    data: chunk.data,
+                                    type: "key",
+                                    timestamp: 0,
+                                })
+                            );
+                        }
+                        break;
                 }
             },
             async flush() {
-                await decoder!.flush();
+                try {
+                    if (decoder && decoder.state === "configured") {
+                        await decoder.flush();
+                    }
+                } finally {
+                    closeDecoder();
+                }
             },
         });
     }
@@ -67,6 +94,16 @@ export class OpusDecodeStream extends TransformStream<
 > {
     constructor(config: AudioDecoderConfig) {
         let decoder: AudioDecoder;
+        const closeDecoder = () => {
+            if (decoder && decoder.state !== "closed") {
+                try {
+                    decoder.close();
+                } catch {
+                    // ignore
+                }
+            }
+        };
+
         super({
             start(controller) {
                 decoder = new AudioDecoder({
@@ -75,23 +112,31 @@ export class OpusDecodeStream extends TransformStream<
                         controller.error(error);
                     },
                     output(output) {
-                        // Opus decodes to "f32",
-                        // converting to another format may cause audio glitches on Chrome.
-                        const options: AudioDataCopyToOptions = {
-                            format: "f32",
-                            planeIndex: 0,
-                        };
-                        const buffer = new Float32Array(
-                            output.allocationSize(options) /
-                            Float32Array.BYTES_PER_ELEMENT
-                        );
-                        output.copyTo(buffer, options);
-                        controller.enqueue(buffer);
+                        try {
+                            // Opus decodes to "f32",
+                            // converting to another format may cause audio glitches on Chrome.
+                            const options: AudioDataCopyToOptions = {
+                                format: "f32",
+                                planeIndex: 0,
+                            };
+                            const buffer = new Float32Array(
+                                output.allocationSize(options) /
+                                Float32Array.BYTES_PER_ELEMENT
+                            );
+                            output.copyTo(buffer, options);
+                            controller.enqueue(buffer);
+                        } finally {
+                            // Always close AudioData to prevent native WebCodecs memory leaks
+                            output.close();
+                        }
                     },
                 });
                 decoder.configure(config);
             },
             transform(chunk) {
+                if (decoder.state !== "configured") {
+                    return;
+                }
                 switch (chunk.type) {
                     case "configuration":
                         // configuration data is opus-in-ogg identification header,
@@ -109,10 +154,17 @@ export class OpusDecodeStream extends TransformStream<
                                 data: chunk.data,
                             })
                         );
+                        break;
                 }
             },
             async flush() {
-                await decoder!.flush();
+                try {
+                    if (decoder && decoder.state === "configured") {
+                        await decoder.flush();
+                    }
+                } finally {
+                    closeDecoder();
+                }
             },
         });
     }

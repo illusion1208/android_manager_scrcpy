@@ -154,10 +154,15 @@ export class ScrcpyKeyboardInjector implements KeyboardInjector {
         this._altRight = false;
         this._metaLeft = false;
         this._metaRight = false;
-        for (const key of this._keys) {
-            this.up(key);
-        }
+        const pressedKeys = [...this._keys];
         this._keys.clear();
+        for (const key of pressedKeys) {
+            try {
+                await this.up(key);
+            } catch {
+                // Ignore errors when transport/controller is already closing
+            }
+        }
     }
 
     public dispose(): void {

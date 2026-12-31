@@ -84,39 +84,75 @@ function findBestTemplateMatch(
                 ? 2 + fastBias
                 : 1 + fastBias;
 
-    const scoreAt = (x: number, y: number) => {
-        let diffSum = 0;
-        let sampleCount = 0;
+    // Pre-extract non-transparent template samples into flat typed arrays once per scale
+    const maxSamples = Math.ceil(template.height / sampleStep) * Math.ceil(template.width / sampleStep);
+    const sampleOffsets = new Int32Array(maxSamples);
+    const sampleR = new Uint8Array(maxSamples);
+    const sampleG = new Uint8Array(maxSamples);
+    const sampleB = new Uint8Array(maxSamples);
+    let sampleCount = 0;
 
-        for (let ty = 0; ty < template.height; ty += sampleStep) {
-            for (let tx = 0; tx < template.width; tx += sampleStep) {
-                const tIndex = (ty * template.width + tx) * 4;
-                if (template.data[tIndex + 3] < 16) {
-                    continue;
-                }
-                const sIndex = ((y + ty) * screenshot.width + (x + tx)) * 4;
-                diffSum += pixelDiffRGB(screenshot.data, template.data, sIndex, tIndex);
-                sampleCount++;
+    for (let ty = 0; ty < template.height; ty += sampleStep) {
+        const rowOffset = ty * screenshot.width;
+        const tRowOffset = ty * template.width;
+        for (let tx = 0; tx < template.width; tx += sampleStep) {
+            const tIndex = (tRowOffset + tx) * 4;
+            if (template.data[tIndex + 3] < 16) {
+                continue;
+            }
+            sampleOffsets[sampleCount] = (rowOffset + tx) * 4;
+            sampleR[sampleCount] = template.data[tIndex];
+            sampleG[sampleCount] = template.data[tIndex + 1];
+            sampleB[sampleCount] = template.data[tIndex + 2];
+            sampleCount++;
+        }
+    }
+
+    if (sampleCount === 0) {
+        return {
+            confidence: 0,
+            x: sx,
+            y: sy,
+            width: template.width,
+            height: template.height,
+            centerX: sx + Math.floor(template.width / 2),
+            centerY: sy + Math.floor(template.height / 2),
+        };
+    }
+
+    const sData = screenshot.data;
+    const sWidth = screenshot.width;
+    const maxDiff = sampleCount * 765;
+
+    const scoreAt = (x: number, y: number, maxAllowedDiff: number) => {
+        const baseOffset = (y * sWidth + x) * 4;
+        let diffSum = 0;
+
+        for (let i = 0; i < sampleCount; i++) {
+            const sIndex = baseOffset + sampleOffsets[i];
+            const dr = sData[sIndex] - sampleR[i];
+            const dg = sData[sIndex + 1] - sampleG[i];
+            const db = sData[sIndex + 2] - sampleB[i];
+            diffSum += (dr < 0 ? -dr : dr) + (dg < 0 ? -dg : dg) + (db < 0 ? -db : db);
+            if (diffSum > maxAllowedDiff) {
+                return -1;
             }
         }
 
-        if (sampleCount === 0) {
-            return -1;
-        }
-
-        const maxDiff = sampleCount * 255 * 3;
         return 1 - (diffSum / maxDiff);
     };
 
     let bestConfidence = -1;
+    let bestMaxDiff = maxDiff;
     let bestX = sx;
     let bestY = sy;
 
     for (let y = sy; y <= endY; y += positionStep) {
         for (let x = sx; x <= endX; x += positionStep) {
-            const confidence = scoreAt(x, y);
+            const confidence = scoreAt(x, y, bestMaxDiff);
             if (confidence > bestConfidence) {
                 bestConfidence = confidence;
+                bestMaxDiff = Math.floor((1 - bestConfidence) * maxDiff);
                 bestX = x;
                 bestY = y;
             }
@@ -132,9 +168,10 @@ function findBestTemplateMatch(
 
         for (let y = refineStartY; y <= refineEndY; y++) {
             for (let x = refineStartX; x <= refineEndX; x++) {
-                const confidence = scoreAt(x, y);
+                const confidence = scoreAt(x, y, bestMaxDiff);
                 if (confidence > bestConfidence) {
                     bestConfidence = confidence;
+                    bestMaxDiff = Math.floor((1 - bestConfidence) * maxDiff);
                     bestX = x;
                     bestY = y;
                 }

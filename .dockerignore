@@ -9,3 +9,8 @@ key.pem
 deploy.tar
 deploy.tar.gz
 deploy_v2.tar.gz
+
+prisma/dev.db
+prisma/macro-assets
+adb-keys
+certs
